@@ -4,22 +4,26 @@
 - 候補が複数あるときは一覧から選択でき、選択結果は呼び出し側へシグナルで通知する
 - Ctrl+T で最前面表示を切り替える。位置・サイズはモニターに対する比率で設定に保存する
 - Ctrl+R で常駐モードの監視を一時停止・再開する。Ctrl+Q で終了する
-- 自分自身を画面キャプチャから除外し、PTCGL に重ねて置いても認識の邪魔にならないようにする
+- 既定では自分自身を画面キャプチャから除外し、PTCGL に重ねて置いても認識の邪魔にならないようにする。
+  スクリーンショットや配信に写したいときは右クリックメニューで切り替える
+- 右クリックメニューに上の操作をまとめる（キー操作を覚えていなくても使えるように）
 - 状態行には操作に関わる状態だけを出す。認識秒数や失敗理由はログファイルに残す
 """
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import (
+    QAction,
     QKeySequence,
     QMoveEvent,
     QPixmap,
     QResizeEvent,
-    QShortcut,
     QShowEvent,
 )
 from PySide6.QtWidgets import (
@@ -37,6 +41,7 @@ if TYPE_CHECKING:
     from ptcgl.capture.window import WindowInfo
     from ptcgl.pipeline import IdentifyResult
 
+log = logging.getLogger(__name__)
 
 # ウィンドウのタイトル。PTCGL 側のウィンドウ検出（target_window.title_pattern）に
 # 引っかからないよう、"Pokemon TCG Live" という並びは含めない
@@ -71,6 +76,7 @@ class MainWindow(QMainWindow):
         self._status_label = QLabel("")
         self._status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._status_label.setStyleSheet("color: #b36b00;")
+        self._status_label.setWordWrap(True)  # 長い案内でウィンドウの最小幅を広げない
         self._watch_label = QLabel("")
         self._watch_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._watch_label.setStyleSheet("color: #666; font-size: 12px;")
@@ -93,10 +99,40 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(container)
         self._status_label.hide()  # 空のラベルが余白にならないよう、文字があるときだけ出す
 
-        QShortcut(QKeySequence("Ctrl+T"), self).activated.connect(self.toggle_always_on_top)
-        QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.toggle_paused)
-        QShortcut(QKeySequence("Ctrl+Q"), self).activated.connect(self.close)
+        # 右クリックメニュー。キー操作もここの QAction に持たせ、メニューにキーを併記する
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.ActionsContextMenu)
+        self._top_action = self._add_action(
+            "常に手前に表示", self.toggle_always_on_top, "Ctrl+T", self.config.overlay.always_on_top
+        )
+        self._capture_action = self._add_action(
+            "スクリーンショット・配信に写す",
+            self.toggle_capture_visible,
+            checked=not self.config.overlay.exclude_from_capture,
+        )
+        self._pause_action = self._add_action("認識を一時停止", self.toggle_paused, "Ctrl+R", False)
+        separator = QAction(self)
+        separator.setSeparator(True)
+        self.addAction(separator)
+        self._add_action("終了", self.close, "Ctrl+Q")
         self._restore_geometry()
+
+    def _add_action(
+        self,
+        text: str,
+        slot: Callable[[], object],
+        shortcut: str | None = None,
+        checked: bool | None = None,
+    ) -> QAction:
+        action = QAction(text, self)
+        if shortcut:
+            action.setShortcut(QKeySequence(shortcut))
+        if checked is not None:
+            action.setCheckable(True)
+            action.setChecked(checked)
+        # triggered の checked 引数は使わず、各 slot が状態を反転してチェックを合わせ直す
+        action.triggered.connect(lambda _checked=False: slot())
+        self.addAction(action)
+        return action
 
     # --- 表示 -------------------------------------------------------------
 
@@ -211,19 +247,45 @@ class MainWindow(QMainWindow):
         on = not bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
         self.config.overlay.always_on_top = on
+        self._top_action.setChecked(on)
         self.show()
 
     def toggle_paused(self) -> None:
         self._paused = not self._paused
+        self._pause_action.setChecked(self._paused)
         self.pause_toggled.emit(self._paused)
+
+    def toggle_capture_visible(self) -> None:
+        """スクリーンショット・配信に写すかどうかを切り替える（設定にも残す）。"""
+        exclude = not self.config.overlay.exclude_from_capture
+        self.config.overlay.exclude_from_capture = exclude
+        self._capture_action.setChecked(not exclude)
+        log.info("表示ウィンドウを画面キャプチャに%s", "写さない" if exclude else "写す")
+        # 非表示中なら次の showEvent で適用される
+        if self.isVisible() and not self._apply_capture_affinity():
+            self.show_message("この Windows では切り替えられません（Windows 10 2004 以降が必要）")
+        elif exclude:
+            self.show_message("スクリーンショット・配信に写りません")
+        else:
+            # 写る状態で PTCGL に重ねると、自分の表示を OCR が読んでしまう
+            self.show_message(
+                "スクリーンショット・配信に写ります（PTCGL に重ねると認識の邪魔になります）"
+            )
+
+    def _apply_capture_affinity(self) -> bool:
+        from ptcgl.capture.window import set_exclude_from_capture
+
+        exclude = self.config.overlay.exclude_from_capture
+        ok = set_exclude_from_capture(int(self.winId()), exclude)
+        if not ok:
+            log.warning("画面キャプチャの除外を%sにできません", "有効" if exclude else "無効")
+        return ok
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
         # setWindowFlag でネイティブウィンドウが作り直されるため、表示のたびに適用する
         if self.config.overlay.exclude_from_capture:
-            from ptcgl.capture.window import set_exclude_from_capture
-
-            set_exclude_from_capture(int(self.winId()), True)
+            self._apply_capture_affinity()
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
         super().resizeEvent(event)

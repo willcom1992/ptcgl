@@ -210,3 +210,63 @@ def test_main_window_title_does_not_match_ptcgl_pattern(qtbot) -> None:  # noqa:
     assert win.windowTitle() == WINDOW_TITLE
     # 自分のウィンドウを PTCGL と誤認しない
     assert re.search(cfg.target_window.title_pattern, WINDOW_TITLE) is None
+
+
+def test_main_window_toggle_capture_visible(qtbot, monkeypatch) -> None:  # noqa: ANN001
+    import ptcgl.capture.window as window_mod
+    from ptcgl.ui.main_window import MainWindow
+
+    calls: list[bool] = []
+    monkeypatch.setattr(
+        window_mod,
+        "set_exclude_from_capture",
+        lambda hwnd, enabled=True: calls.append(enabled) or True,
+    )
+    cfg = AppConfig()  # 既定はキャプチャに写さない
+    win = MainWindow(cfg)
+    qtbot.addWidget(win)
+    assert win._capture_action.isChecked() is False
+    win.show()
+    qtbot.waitExposed(win)
+    assert calls == [True]  # 表示時に除外を適用する
+
+    win.toggle_capture_visible()
+    assert cfg.overlay.exclude_from_capture is False  # 設定にも残る（終了時に保存される）
+    assert win._capture_action.isChecked() is True
+    assert calls[-1] is False
+    assert "写ります" in win._status_label.text()
+
+    win.toggle_capture_visible()
+    assert cfg.overlay.exclude_from_capture is True
+    assert win._capture_action.isChecked() is False
+    assert calls[-1] is True
+    assert "写りません" in win._status_label.text()
+
+
+def test_main_window_toggle_capture_reports_unsupported(qtbot, monkeypatch) -> None:  # noqa: ANN001
+    import ptcgl.capture.window as window_mod
+    from ptcgl.ui.main_window import MainWindow
+
+    monkeypatch.setattr(window_mod, "set_exclude_from_capture", lambda hwnd, enabled=True: False)
+    win = MainWindow(AppConfig())
+    qtbot.addWidget(win)
+    win.show()
+    qtbot.waitExposed(win)
+    win.toggle_capture_visible()
+    assert "切り替えられません" in win._status_label.text()
+
+
+def test_main_window_context_menu_reflects_toggles(qtbot) -> None:  # noqa: ANN001
+    from ptcgl.ui.main_window import MainWindow
+
+    cfg = AppConfig()
+    cfg.overlay.exclude_from_capture = False
+    win = MainWindow(cfg)
+    qtbot.addWidget(win)
+    texts = [a.text() for a in win.actions() if not a.isSeparator()]
+    assert texts == ["常に手前に表示", "スクリーンショット・配信に写す", "認識を一時停止", "終了"]
+    assert win._capture_action.isChecked() is True  # 設定の値を反映する
+    win._pause_action.trigger()  # メニューから選んでも Ctrl+R と同じ動作
+    assert win._pause_action.isChecked() is True
+    win.toggle_paused()
+    assert win._pause_action.isChecked() is False
