@@ -97,6 +97,15 @@ class RecognitionWorker(QObject):
             self._timer = QTimer(self)
             self._timer.setInterval(max(int(self._config.capture.interval_ms), 100))
             self._timer.timeout.connect(self._tick)
+            # OCR モデルの読み込み（2〜3 秒）を監視の開始前に済ませる。ここで読まないと、
+            # 最初に出したカードの認識に読み込み時間が乗る
+            self.status_changed.emit("OCR を準備中...")
+            try:
+                self._pipeline.warm_up()
+            except Exception:  # 準備に失敗しても監視は始める（初回の認識時に読み込まれる）
+                log.exception("OCR の準備に失敗")
+            if self._stopping:
+                return
         self._timer.start()
         self.status_changed.emit("PTCGL のウィンドウを探しています...")
 

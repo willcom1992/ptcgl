@@ -123,7 +123,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     app = _create_app(argv if argv is not None else sys.argv)
     log.info(
-        "起動: interval=%dms ocr_threads=%s", cfg.capture.interval_ms, cfg.ocr_threads or "auto"
+        "起動: interval=%dms ocr_threads=%s ocr_mem_arena=%s",
+        cfg.capture.interval_ms,
+        cfg.ocr_threads or "auto",
+        cfg.ocr_mem_arena,
     )
     try:
         if cfg.check_monitor_change(monitor_fingerprint()):

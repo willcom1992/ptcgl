@@ -1,5 +1,7 @@
 """CardRepository の照合ロジック（ネットワーク不使用）。"""
 
+import os
+import time
 from pathlib import Path
 
 import httpx
@@ -189,6 +191,76 @@ def test_find_japanese_fetches_candidates_in_release_order(tmp_path: Path) -> No
     before = len(requested)
     assert repo.find_japanese(CardRef("en", "DRI", "81")).source == "cache"
     assert len(requested) == before
+
+
+def _expire_cache(tmp_path: Path) -> None:
+    """ページのキャッシュを期限（7 日）切れにする。"""
+    old = time.time() - 8 * 24 * 3600
+    for path in (tmp_path / "cache").iterdir():
+        os.utime(path, (old, old))
+
+
+def test_find_japanese_does_not_refetch_expired_pages_for_settled_same_art(tmp_path: Path) -> None:
+    repo, requested = _recording_repo(tmp_path, ROUTES)
+    en = CardRef("en", "SVI", "1")
+    first = repo.find_japanese(en)
+    assert first.same_art is True and first.source == "auto"
+    _expire_cache(tmp_path)
+    before = len(requested)
+    # 同一絵柄で確定済み: 期限切れでも英語・日本語ページを取り直さない（表示は変わらない）
+    again = repo.find_japanese(en)
+    assert again.source == "cache"
+    assert again.best is not None and again.best.ref == first.best.ref
+    assert again.best.name_ja == "クヌギダマ"
+    assert len(requested) == before
+
+
+def test_find_japanese_refetches_expired_pages_for_manual_different_art(tmp_path: Path) -> None:
+    repo, requested = _recording_repo(tmp_path, ROUTES)
+    en = CardRef("en", "SVI", "1")
+    repo.find_japanese(en)
+    alt = repo.get_japanese_card(CardRef("jp", "SVD", "1"))
+    repo.confirm(en, alt, same_art=False)
+    _expire_cache(tmp_path)
+    before = len(requested)
+    # 別イラストのまま手動で選んだ対応は、新しい日本語版を候補に載せるため従来どおり取り直す
+    result = repo.find_japanese(en)
+    assert result.source == "manual" and result.same_art is False
+    assert requested[before:] == [
+        "https://limitlesstcg.com/cards/SVI/1",
+        "https://limitlesstcg.com/cards/jp/SVD/1",
+    ]
+
+
+def test_get_card_page_remembers_missing_pages(tmp_path: Path, monkeypatch) -> None:
+    from ptcgl.data import cards as cards_mod
+
+    repo, requested = _recording_repo(tmp_path, ROUTES)
+    ref = CardRef("en", "CRI", "168")
+    with pytest.raises(cards_mod.CardPageNotFoundError):
+        repo.get_card_page(ref)
+    with pytest.raises(cards_mod.CardPageNotFoundError):
+        repo.get_card_page(ref)
+    assert requested == ["https://limitlesstcg.com/cards/CRI/168"]  # 404 は 1 回だけ確かめる
+    # 覚えている時間を過ぎたら確かめ直す
+    monkeypatch.setattr(cards_mod, "MISSING_PAGE_TTL_SECONDS", 0.0)
+    with pytest.raises(cards_mod.CardPageNotFoundError):
+        repo.get_card_page(ref)
+    assert len(requested) == 2
+
+
+def test_get_card_page_keeps_cached_page_when_refresh_returns_404(tmp_path: Path) -> None:
+    routes = dict(ROUTES)
+    repo, requested = _recording_repo(tmp_path, routes)
+    ref = CardRef("en", "SVI", "1")
+    assert repo.get_card_page(ref).name == "Pineco"
+    _expire_cache(tmp_path)
+    del routes[ref.page_url]  # 取り直しは 404 になる
+    # 以前取れたページを使い、「無い」とは覚えない
+    assert repo.get_card_page(ref).name == "Pineco"
+    assert repo.get_card_page(ref, allow_stale=True).name == "Pineco"
+    assert requested.count(ref.page_url) == 2  # 初回と、期限切れの取り直し 1 回
+    assert ref not in repo._missing_pages
 
 
 def test_find_japanese_falls_back_when_set_index_is_unavailable(tmp_path: Path) -> None:

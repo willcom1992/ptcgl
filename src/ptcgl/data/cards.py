@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+import httpx
+
 from ptcgl.data.cache import CachedHttpClient
 from ptcgl.data.limitless import (
     JP_SETS_URL,
@@ -39,8 +41,16 @@ PAGE_MAX_AGE_SECONDS = 7 * 24 * 3600
 # 日本語セット一覧（発売日）も新弾で増えるだけなので 7 日で取り直す
 JP_SETS_MAX_AGE_SECONDS = 7 * 24 * 3600
 
+# 404 だったカードページを覚えておく時間と件数（メモリ上のみ。再起動すれば確かめ直す）
+MISSING_PAGE_TTL_SECONDS = 3600.0
+MISSING_PAGE_CACHE_SIZE = 256
+
 # 日本語の通常拡張パック（SV1S, SV2a, SV10, M1L, M2a ...）。プロモ・構築済みより優先する
 _MAIN_EXPANSION_RE = re.compile(r"^(SV|M)\d+[A-Za-z]?$")
+
+
+class CardPageNotFoundError(LookupError):
+    """Limitless にそのカードページが無い（404）。存在しない番号や、番号の読み違い。"""
 
 
 @dataclass(frozen=True)
@@ -149,16 +159,50 @@ class CardRepository:
         self._images_dir = images_dir
         self._mapping = mapping
         self._jp_releases: tuple[float, dict[str, str]] | None = None  # (取得時刻, 表)
+        self._missing_pages: dict[CardRef, float] = {}  # 404 だったページ → 確認した時刻
 
     # --- Limitless ページ取得 -------------------------------------------------
 
-    def get_card_page(self, ref: CardRef) -> CardPage:
-        html = self._http.get_text(ref.page_url, max_age=PAGE_MAX_AGE_SECONDS)
+    def get_card_page(self, ref: CardRef, allow_stale: bool = False) -> CardPage:
+        """カードページを取得して解析する。
+
+        `allow_stale` なら期限（7 日）を過ぎたキャッシュもそのまま使い、キャッシュが無いときだけ
+        取りに行く（同一絵柄で確定済みの対応付け用。`find_japanese()` 参照）。
+
+        ページが無い（404）ときは `CardPageNotFoundError`。無かったことは 1 時間覚えておき、
+        その間は取りに行かない。分母が衝突するセットの候補には存在しない番号が混ざり
+        （WHT #168 に対する CRI #168）、覚えないと同じカードを認識するたびに 404 のアクセスが走る
+        （対戦ログ 2026-11-15: HTTP 74 回中 25 回が 404、同じ URL に 14 回）。
+        """
+        missing_at = self._missing_pages.get(ref)
+        if missing_at is not None:
+            if time.monotonic() - missing_at < MISSING_PAGE_TTL_SECONDS:
+                raise CardPageNotFoundError(f"カードページがありません（404）: {ref}")
+            del self._missing_pages[ref]
+        max_age = None if allow_stale else PAGE_MAX_AGE_SECONDS
+        try:
+            html = self._http.get_text(ref.page_url, max_age=max_age)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            if self._http.is_cached(ref.page_url):
+                # 期限切れの取り直しが 404 でも、以前取れたページがあればそれを使う
+                # （一時的な 404 で、表示できていたカードを「無い」と覚えない）
+                html = self._http.get_text(ref.page_url, max_age=None)
+            else:
+                if len(self._missing_pages) >= MISSING_PAGE_CACHE_SIZE:
+                    self._missing_pages.pop(next(iter(self._missing_pages)))
+                self._missing_pages[ref] = time.monotonic()
+                raise CardPageNotFoundError(f"カードページがありません（404）: {ref}") from exc
         try:
             return parse_card_page(html, ref_hint=ref)
         except ValueError:
             self._http.invalidate(ref.page_url)  # メンテナンス画面等を保存し続けない
             raise
+
+    def has_cached_page(self, ref: CardRef) -> bool:
+        """カードページが手元（ディスクキャッシュ）にあるか。期限は問わない。"""
+        return self._http.is_cached(ref.page_url)
 
     def jp_release_dates(self) -> dict[str, str]:
         """日本語セットの発売日（セットコード → YYYY-MM-DD）。一覧ページは 7 日ごとに取り直す。"""
@@ -198,13 +242,18 @@ class CardRepository:
         )
         return ranked
 
-    def get_japanese_card(self, ref: CardRef, fetch_page: bool = True) -> JapaneseCard:
-        """日本語カード情報を返す。`fetch_page=False` ならページを取得せず URL だけ組み立てる。"""
+    def get_japanese_card(
+        self, ref: CardRef, fetch_page: bool = True, allow_stale: bool = False
+    ) -> JapaneseCard:
+        """日本語カード情報を返す。`fetch_page=False` ならページを取得せず URL だけ組み立てる。
+
+        `allow_stale` は `get_card_page()` と同じ（期限切れのキャッシュを取り直さない）。
+        """
         if not fetch_page:
             return JapaneseCard(
                 ref=ref, name_ja="", set_name="", illustrator=None, image_url=jp_image_url(ref)
             )
-        page = self.get_card_page(ref)
+        page = self.get_card_page(ref, allow_stale=allow_stale)
         return JapaneseCard(
             ref=ref,
             name_ja=page.name,
@@ -262,8 +311,16 @@ class CardRepository:
         1. 保存済み対応表（自動確定・手動選択）があればそれを使う。
         2. Limitless 英語ページの JP. Prints を候補とし、イラストレーター一致を同一絵柄とする。
         3. 同一絵柄が無ければ別イラスト候補として返し、自動確定しない。
+
+        同一絵柄で確定済みの対応付けがあるカードは、期限（7 日）を過ぎたページを取り直さない。
+        取り直しても表示する日本語版は変わらず、取り直すと既知のカードでも 7 日ごとに英語・日本語
+        ページの 2 回のアクセス（1 秒 1 回なので 1〜2 秒）が挟まり、オフラインでは照合に失敗する。
+        別イラストのまま手動で選んだ対応付けは従来どおり取り直す（後から同一絵柄の日本語版が
+        出たときに候補一覧へ載せるため）。
         """
-        en_page = self.get_card_page(en_ref)
+        saved = self._mapping.get(en_ref) if use_saved and self._mapping is not None else None
+        settled = saved is not None and saved.same_art
+        en_page = self.get_card_page(en_ref, allow_stale=settled)
 
         if not en_page.jp_prints:
             return MatchResult(
@@ -274,31 +331,27 @@ class CardRepository:
                 reason="日本語版の印刷が見つかりません",
             )
 
-        if use_saved and self._mapping is not None:
-            saved = self._mapping.get(en_ref)
-            if saved is not None:
-                entries = rank_candidates(en_page.jp_prints)
-                try:
-                    card = self.get_japanese_card(saved.jp)
-                except (
-                    Exception
-                ) as exc:  # ページ欠落等。保存済みの対応は維持し、画像 URL だけで扱う
-                    log.warning("保存済み日本語カードページの取得に失敗: %s (%s)", saved.jp, exc)
-                    card = self.get_japanese_card(saved.jp, fetch_page=False)
-                others = [
-                    self.get_japanese_card(e.ref, fetch_page=False)
-                    for e in entries
-                    if e.ref != saved.jp
-                ]
-                return MatchResult(
-                    en=en_page,
-                    best=card,
-                    same_art=saved.same_art,
-                    confidence=1.0,
-                    candidates=[card, *others],
-                    reason="保存済みの対応付け",
-                    source="cache" if saved.source == "auto" else "manual",
-                )
+        if saved is not None:
+            entries = rank_candidates(en_page.jp_prints)
+            try:
+                card = self.get_japanese_card(saved.jp, allow_stale=settled)
+            except Exception as exc:  # ページ欠落等。保存済みの対応は維持し、画像 URL だけで扱う
+                log.warning("保存済み日本語カードページの取得に失敗: %s (%s)", saved.jp, exc)
+                card = self.get_japanese_card(saved.jp, fetch_page=False)
+            others = [
+                self.get_japanese_card(e.ref, fetch_page=False)
+                for e in entries
+                if e.ref != saved.jp
+            ]
+            return MatchResult(
+                en=en_page,
+                best=card,
+                same_art=saved.same_art,
+                confidence=1.0,
+                candidates=[card, *others],
+                reason="保存済みの対応付け",
+                source="cache" if saved.source == "auto" else "manual",
+            )
 
         entries = self._rank_for_matching(en_ref, en_page.jp_prints)
         en_artist = _normalize_artist(en_page.illustrator)

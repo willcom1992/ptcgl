@@ -74,7 +74,7 @@ def test_watcher_recognizes_immediately_when_card_appears() -> None:
     assert w.decide(_frame_with_card(40, 221)).recognize is False  # わずかな揺れも無視
 
 
-def test_watcher_uses_full_frame_when_most_of_screen_changes() -> None:
+def test_watcher_reports_no_region_when_most_of_screen_changes() -> None:
     w = FrameWatcher()
     w.decide(_frame(40))
     d = w.decide(_frame(200))
@@ -202,7 +202,7 @@ class _Fake:
         self.frames: list[np.ndarray] = []
         self.identify_calls: list[tuple[int, int]] = []  # 渡された画像の (h, w)
         self.statuses: list[str] = []
-        self.found_on_region = False
+        self.found = False
 
     def find(self) -> WindowInfo | None:
         return self.window
@@ -215,11 +215,11 @@ class _Fake:
 
     def identify(self, frame: np.ndarray) -> IdentifyResult:
         self.identify_calls.append(frame.shape[:2])
-        if self.found_on_region and frame.shape[0] < 720:
+        if self.found:
             from ptcgl.data.limitless import CardRef
 
             res = IdentifyResult(en_ref=CardRef("en", "MEG", "76"))
-            res.card_box = CardBox(0.0, 0.0, 1.0, 1.0)
+            res.card_box = CardBox(0.3, 0.25, 0.25, 0.6)
             res.match = SimpleNamespace(best=object())  # type: ignore[assignment]
             return res
         return IdentifyResult(error="拡大表示されたカードが見つかりません")
@@ -242,32 +242,30 @@ def test_session_reports_missing_window_and_minimized() -> None:
     assert s.step().kind == "minimized"
 
 
-def test_session_tries_changed_region_then_full_frame() -> None:
+def test_session_reads_the_full_frame_only() -> None:
     fake = _Fake()
     fake.frames = [_frame(40), _frame_with_card(40, 220)]
     s = fake.session()
     assert s.step().kind == "idle"
     ev = s.step()
+    # 変化した領域はログ用に報告するだけで、切り出して先に読むことはしない
     assert ev.kind == "result" and ev.region is not None
-    # 変化領域（小さい画像）→ 見つからず → 全画面 の順
-    assert len(fake.identify_calls) == 2
-    assert fake.identify_calls[0][0] < 720 and fake.identify_calls[1] == (720, 1280)
+    assert fake.identify_calls == [(720, 1280)]
     assert fake.statuses == ["認識中..."]
 
 
-def test_session_region_hit_skips_full_frame() -> None:
+def test_session_success_keeps_frame_coordinates_and_waits_for_next_change() -> None:
     fake = _Fake()
-    fake.found_on_region = True
+    fake.found = True
     fake.frames = [_frame(40), _frame_with_card(40, 220), _frame_with_card(40, 220)]
     s = fake.session()
     s.step()
     ev = s.step()
     assert ev.kind == "result" and ev.result is not None and ev.result.ok
-    assert len(fake.identify_calls) == 1
-    # 領域内の座標がフレーム全体の比率に戻っていること
-    box = ev.result.card_box
-    assert box is not None and 0 < box.rx < 0.4 and box.rw < 0.5
-    assert s.step().kind == "idle"
+    assert fake.identify_calls == [(720, 1280)]
+    # 全画面で読むので、カード領域はフレーム全体の比率のまま
+    assert ev.result.card_box == CardBox(0.3, 0.25, 0.25, 0.6)
+    assert s.step().kind == "idle"  # 同じ画面は読み直さない
 
 
 def test_session_falls_back_to_full_ocr_when_identify_is_given() -> None:
@@ -288,7 +286,7 @@ def test_session_falls_back_to_full_ocr_when_identify_is_given() -> None:
     s.step()
     ev = s.step()
     assert ev.kind == "result" and ev.result is not None and not ev.result.ok
-    assert fast_calls == [False, True]  # 変化領域 → 全画面
+    assert fast_calls == [True]  # 全画面だけ（変化領域を先に読まない）
     assert fake.identify_calls == [(720, 1280)]
 
 
@@ -306,7 +304,7 @@ def test_session_without_identify_stops_after_fast_path() -> None:
     s.step()
     ev = s.step()
     assert ev.kind == "result" and ev.result is not None and not ev.result.ok
-    assert fast_calls == [False, True]
+    assert fast_calls == [True]
     assert fake.identify_calls == []
     with pytest.raises(ValueError):
         WatchSession(fake.find, fake.refresh, fake.grab, None)
@@ -325,13 +323,12 @@ def test_session_aborts_when_screen_changes_during_recognition(monkeypatch) -> N
                 return IdentifyResult(error="画面が変わったため中断", cancelled=True)
         return IdentifyResult(error="番号行が見つかりません（高速パス）")
 
-    # 基準 → カード出現（認識開始）→ 変化領域で失敗した直後の撮り直しで画面が大きく変わっている
+    # 基準 → カード出現（認識開始）→ 高速パスの中の撮り直しで画面が大きく変わっている
     fake.frames = [_frame(40), _frame_with_card(40, 220), _frame(200)]
     s = WatchSession(fake.find, fake.refresh, fake.grab, None, identify_fast=identify_fast)
     s.step()
     ev = s.step()
     assert ev.kind == "aborted" and ev.result is not None and ev.result.cancelled
-    # 変化領域の直後は箱が分からないので判定せず、全画面の高速パスの中で打ち切る
     assert full_calls == 1
     assert not fake.frames
 
@@ -353,7 +350,7 @@ def test_session_aborts_between_fast_path_and_full_pipeline(monkeypatch) -> None
     def identify_fast(frame: np.ndarray, full_frame: bool = False, cancel=None) -> IdentifyResult:  # noqa: ANN001
         return IdentifyResult(error="番号行が見つかりません（高速パス）")
 
-    # 変化領域の後は撮り直さない。全画面の高速パスの後の撮り直しで画面が変わっている
+    # 全画面の高速パスの後の撮り直しで画面が変わっている
     card = _frame_with_card(40, 220)
     fake.frames = [_frame(40), card, _frame(200)]
     s = WatchSession(fake.find, fake.refresh, fake.grab, fake.identify, identify_fast=identify_fast)

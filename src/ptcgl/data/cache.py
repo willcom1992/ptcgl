@@ -1,7 +1,7 @@
 """HTTP 取得結果のディスクキャッシュ。
 
 外部サイト（Limitless, TCGdex）へのアクセスはすべてこのクライアントを経由し、
-同一 URL の再取得を避ける。ネットワーク取得には最小間隔を設け、負荷をかけない。
+同一 URL の再取得を避ける。ネットワーク取得にはホストごとの最小間隔を設け、負荷をかけない。
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ class CachedHttpClient:
         )
         self._lock = threading.Lock()
         self._file_lock = threading.Lock()
-        self._last_request_at = 0.0
+        self._last_request_at: dict[str, float] = {}  # ホスト → 最後にアクセスした時刻
 
     def _path_for(self, url: str) -> Path:
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -47,11 +47,22 @@ class CachedHttpClient:
     def is_cached(self, url: str) -> bool:
         return self._path_for(url).exists()
 
-    def _throttle(self) -> None:
-        wait = self.min_interval - (time.monotonic() - self._last_request_at)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_request_at = time.monotonic()
+    def _throttle(self, url: str) -> None:
+        """同じホストへのアクセスを `min_interval` 秒あける。
+
+        間隔はホストごとに数える。カードページ（limitlesstcg.com）と画像（CDN）は別のサーバーなので、
+        ページの直後に画像を取っても、どちらのサーバーにも 1 秒 1 回を超えない。初めて見るカードは
+        英語ページ → 日本語ページ → 画像 の 3 回で、全体で 1 つの間隔だと画像の前にも 1 秒
+        待っていた。呼び出し側（`get_bytes` / `get_file`）が `_lock` を取っているので、
+        同時には 1 件しか通らない。
+        """
+        host = httpx.URL(url).host
+        last = self._last_request_at.get(host)
+        if last is not None:
+            wait = self.min_interval - (time.monotonic() - last)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_request_at[host] = time.monotonic()
 
     def _fetch(
         self, url: str, max_retries: int | None = None, timeout: float | None = None
@@ -59,7 +70,7 @@ class CachedHttpClient:
         retries = self.max_retries if max_retries is None else max_retries
         last_error: Exception | None = None
         for attempt in range(retries + 1):
-            self._throttle()
+            self._throttle(url)
             try:
                 if timeout is None:
                     response = self._client.get(url)

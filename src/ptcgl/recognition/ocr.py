@@ -8,14 +8,20 @@
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 import cv2
 import numpy as np
 
+log = logging.getLogger(__name__)
+
 MAX_AUTO_THREADS = 4
+WARM_UP_LINES = 6  # 事前読み込みで認識する行数（RapidOCR の 1 バッチ）
 
 
 def default_ocr_threads() -> int:
@@ -62,24 +68,84 @@ def crop_box(image: np.ndarray, box: Box, pad: int = 2) -> np.ndarray:
     )
 
 
+@contextmanager
+def cpu_mem_arena_enabled() -> Iterator[None]:
+    """この中で RapidOCR が作る onnxruntime セッションの CPU メモリアリーナを有効にする。
+
+    RapidOCR はアリーナを無効にしてセッションを作る（`enable_cpu_mem_arena = False`）。その状態では
+    初めての入力サイズの推論が 5〜6 倍遅い（開発機で認識 6 行が 44 ms → 270 ms、検出が
+    70〜90 ms → 270〜300 ms。同じサイズの 2 回目からは速い）。高速パスは行の幅・行数や切り出した
+    領域の大きさが毎回違うので、ほとんどの推論がこの「初めてのサイズ」に当たる。
+    アリーナを有効にすると確保したメモリを使い回すので、サイズが変わっても遅くならない。
+    代わりに確保したメモリを保持し続ける（開発機で常駐 270 MB → 820 MB。大きさの違う領域を
+    250 回認識しても 830 MB で頭打ち）。メモリの少ない PC では設定 `ocr_mem_arena` で切れる。
+
+    RapidOCR の内部（`OrtInferSession._init_sess_opts`）を一時的に差し替える。内部の構成が
+    変わっていて差し替えられない場合は何もしない（従来どおり動く）。
+    """
+    try:
+        from rapidocr_onnxruntime.utils.infer_engine import OrtInferSession
+
+        original = OrtInferSession.__dict__["_init_sess_opts"]
+        make_options = original.__func__
+    except (ImportError, KeyError, AttributeError):
+        log.warning("RapidOCR の内部構成が想定と違うため、メモリアリーナは既定のままにします")
+        original = None
+
+    if original is None:
+        yield
+        return
+
+    def with_arena(config: Any) -> Any:
+        options = make_options(config)
+        options.enable_cpu_mem_arena = True
+        return options
+
+    OrtInferSession._init_sess_opts = staticmethod(with_arena)
+    try:
+        yield
+    finally:
+        OrtInferSession._init_sess_opts = original
+
+
 class OcrEngine:
     """RapidOCR のラッパー。初回呼び出し時にモデルを遅延ロードする。"""
 
-    def __init__(self, threads: int | None = None, use_cls: bool = False) -> None:
+    def __init__(
+        self, threads: int | None = None, use_cls: bool = False, mem_arena: bool = True
+    ) -> None:
         self._engine: Any = None
         self.threads = threads if threads and threads > 0 else default_ocr_threads()
         self.use_cls = use_cls
+        # onnxruntime の CPU メモリアリーナ。有効だと速いがメモリを約 550 MB 多く保持する
+        # （`cpu_mem_arena_enabled()` 参照）
+        self.mem_arena = mem_arena
 
     def _get_engine(self) -> Any:
         if self._engine is None:
             from rapidocr_onnxruntime import RapidOCR
 
-            self._engine = RapidOCR(
-                intra_op_num_threads=self.threads,
-                inter_op_num_threads=1,
-                use_cls=self.use_cls,
-            )
+            with cpu_mem_arena_enabled() if self.mem_arena else nullcontext():
+                self._engine = RapidOCR(
+                    intra_op_num_threads=self.threads,
+                    inter_op_num_threads=1,
+                    use_cls=self.use_cls,
+                )
         return self._engine
+
+    def warm_up(self, long_side: int = 1600) -> None:
+        """モデルを読み込み、検出と認識を 1 回ずつ空打ちする。`long_side` は検出に渡す画像の長辺。
+
+        読み込みは初回の呼び出しまで遅らせているため、何もしないと最初に出したカードの認識に
+        読み込み時間が乗る（常駐ログ 2026-11-12: 初回の検出だけ 2.6 秒、以後は 0.3 秒）。
+        onnxruntime は初めての入力サイズでも余分に時間がかかるので、常駐モードの全画面の検出
+        （16:9 の画面を `long_side` に縮小した大きさ）と 1 段分の認識（6 行）に近い大きさで
+        空打ちする。
+        """
+        shape = (max(long_side * 9 // 16, 64), max(long_side, 320), 3)
+        frame = np.random.default_rng(0).integers(0, 256, shape, dtype=np.uint8)
+        self.detect(frame)
+        self.recognize([frame[:48, :320]] * WARM_UP_LINES)
 
     def read(self, image: np.ndarray) -> list[OcrLine]:
         result, _ = self._get_engine()(image, use_cls=self.use_cls)

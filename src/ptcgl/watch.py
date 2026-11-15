@@ -5,9 +5,9 @@
 
 遅延を抑えるための方針:
 - 変化を検知したら静止を待たずに認識する（カードの拡大表示は 1 フレームで出終わることが多い）
-- 直前の基準フレームとの差分から「変化した領域」の外接矩形を求め、まずそこだけを OCR する。
-  全画面 OCR（0.5〜1.5 秒）を省き、小さな領域の OCR（0.2〜0.4 秒）だけで済ませる。
-  領域で見つからなければ全画面で再試行する
+- 認識は常に全画面の高速パスで行う。変化した領域だけを先に読む経路は廃止した（対戦ログ
+  2026-11-12: 110 回中、領域で直接読めたのは 13 回。外れると 1 回 0.3〜0.6 秒を失い、当たっても
+  全画面の番号行の経路より遅かった）。変化領域の外接矩形はログ用に求めるだけ
 - 認識の段階の切れ目で画面を撮り直し、認識中のフレームから画面が変わっていれば残りを打ち切る
   （演出中の古いフレームに時間を使わず、次のティックで新しい画面を読む）。ただし読んでいる文字の
   箱の中の差分が CANCEL_TEXT_DIFF_RATIO 倍のしきい値に満たなければ続ける（詳細表示の背後で
@@ -35,14 +35,14 @@ import numpy as np
 
 from ptcgl.capture.window import WindowInfo
 from ptcgl.pipeline import IdentifyResult
-from ptcgl.recognition.detector import CardBox, crop, to_frame_box
+from ptcgl.recognition.detector import CardBox
 
 log = logging.getLogger(__name__)
 
 _THUMB_WIDTH = 320
 _REGION_PIXEL_THRESHOLD = 24  # 変化した画素とみなす輝度差（0-255）
 _REGION_PAD_RATIO = 0.04  # 変化領域の外側に足す余白（フレーム比）
-MAX_REGION_AREA = 0.6  # これより広く変化していれば全画面扱い
+MAX_REGION_AREA = 0.6  # これより広く変化していれば「全画面の変化」として記録する（ログ用）
 MAX_BACKOFF_TICKS = 40
 # 静止画面での失敗後、次の変化から認識までに待つティック数（既定 0.5 秒）
 STABLE_FAILURE_WAIT_TICKS = 2
@@ -112,11 +112,12 @@ def changed_region(reference: np.ndarray, current: np.ndarray) -> CardBox | None
 class Decision:
     recognize: bool
     stable: bool = True
-    region: CardBox | None = None  # None なら全画面
+    # 変化した領域（ログ用。認識は常に全画面で行う）。None は画面の大半が変わった
+    region: CardBox | None = None
 
 
 class FrameWatcher:
-    """フレーム列から「認識すべき瞬間」と「見るべき領域」を判定する。"""
+    """フレーム列から「認識すべき瞬間」を判定する。変化した領域もログ用に求める。"""
 
     def __init__(self, change_threshold: float = 4.0, stable_threshold: float = 1.5) -> None:
         self.change_threshold = change_threshold
@@ -228,7 +229,7 @@ class WatchEvent:
     message: str = ""
     result: IdentifyResult | None = None
     elapsed_ms: float = 0.0
-    region: CardBox | None = None
+    region: CardBox | None = None  # 変化した領域（ログ用）
     stable: bool = True  # 認識したフレームが静止していたか（ログ用）
     background_changes: int = 0  # 認識中に文字の箱の外だけが変わった回数（ログ用）
 
@@ -345,30 +346,12 @@ class WatchSession:
         """認識中のフレームから画面が変わったかを、撮り直して判定する関数を返す。"""
         return ChangeCanceller(self._grab, frame, rect, self.watcher.change_threshold)
 
-    def _recognize(
-        self, frame: np.ndarray, region: CardBox | None, cancel: ChangeCanceller
-    ) -> IdentifyResult:
-        """変化領域 → 全画面の高速パス → （あれば）通常パイプラインの順に試す。
+    def _recognize(self, frame: np.ndarray, cancel: ChangeCanceller) -> IdentifyResult:
+        """全画面の高速パス → （あれば）通常パイプラインの順に試す。
 
         段階の切れ目で `cancel` を確認し、画面が変わっていれば `cancelled` 付きの結果を返す。
-        変化領域で見つからなかった直後は確認しない: ここでは文字の箱が分からず画面全体の差分で
-        判定することになり、盤面の演出だけで打ち切ってしまう（対戦ログで中断の約 1 割）。
-        全画面の高速パスが検出の直後に箱の中の差分で判定する。
+        変化した領域だけを先に読むことはしない（モジュールの説明を参照）。
         """
-        if region is not None:
-            sub = crop(frame, region)
-            if sub.shape[0] >= 32 and sub.shape[1] >= 32:
-                identify = self._identify_fast or self._identify
-                assert identify is not None
-                result = identify(sub)
-                if result.ok:
-                    result.card_box = to_frame_box(result.card_box, region)
-                    return result
-                log.info(
-                    "変化領域では見つからず全画面で再試行: %s timings=%s",
-                    result.error,
-                    {k: round(v) for k, v in result.timings_ms.items()},
-                )
         if self._identify_fast is not None:
             result = self._identify_fast(frame, full_frame=True, cancel=cancel)
             if result.ok or result.cancelled or self._identify is None:
@@ -404,7 +387,7 @@ class WatchSession:
         t0 = time.perf_counter()
         try:
             cancel = self._make_cancel(frame, window.client_rect)
-            result = self._recognize(frame, decision.region, cancel)
+            result = self._recognize(frame, cancel)
         except Exception:
             log.exception("認識中にエラー")
             self.watcher.mark_recognized(frame, found=False)

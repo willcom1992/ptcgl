@@ -90,6 +90,8 @@ class AppConfig:
     db_path: Path = field(default_factory=default_db_path)
     http_min_interval: float = 1.0
     ocr_threads: int = 0  # onnxruntime のスレッド数。0 なら自動（論理コアの半分、2〜4）
+    # onnxruntime の CPU メモリアリーナ。有効だと認識が 3〜4 割速いが、メモリを約 550 MB 多く使う
+    ocr_mem_arena: bool = True
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -154,6 +156,7 @@ class AppConfig:
                 setattr(cfg, key, Path(d[key]))
         cfg.http_min_interval = float(d.get("http_min_interval", cfg.http_min_interval))
         cfg.ocr_threads = int(d.get("ocr_threads", cfg.ocr_threads))
+        cfg.ocr_mem_arena = bool(d.get("ocr_mem_arena", cfg.ocr_mem_arena))
         return cfg
 
     def check_monitor_change(self, current_fingerprint: str) -> bool:

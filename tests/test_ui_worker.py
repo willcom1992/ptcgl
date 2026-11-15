@@ -37,6 +37,10 @@ class _FakePipeline:
         self.repo = _FakeRepo()
         self.calls = 0
         self.frame_calls = 0
+        self.warm_ups = 0
+
+    def warm_up(self) -> None:
+        self.warm_ups += 1
 
     def identify_frame(
         self, frame: np.ndarray, box=None, native_retry: bool = True
@@ -92,6 +96,43 @@ def test_worker_emits_window_then_result(qtbot, monkeypatch) -> None:  # noqa: A
     assert pipeline.calls == 1
     assert pipeline.frame_calls == 0  # 手動領域の設定が無ければ通常パイプラインは使わない
     assert statuses[-1] == "監視中"
+
+
+def test_worker_start_loads_ocr_before_watching(qtbot, monkeypatch) -> None:  # noqa: ANN001
+    pipeline = _FakePipeline()
+    w = _worker(monkeypatch, pipeline, [])
+    statuses: list[str] = []
+    w.status_changed.connect(statuses.append)
+    w.start()
+    try:
+        assert pipeline.warm_ups == 1
+        assert statuses == ["OCR を準備中...", "PTCGL のウィンドウを探しています..."]
+        assert w._timer is not None and w._timer.isActive()
+        w.start()  # 再開では読み込み直さない
+        assert pipeline.warm_ups == 1
+    finally:
+        w.stop()
+
+
+def test_worker_start_survives_warm_up_failure_and_honours_stop(qtbot, monkeypatch) -> None:  # noqa: ANN001
+    pipeline = _FakePipeline()
+    w = _worker(monkeypatch, pipeline, [])
+
+    def broken() -> None:
+        raise RuntimeError("モデルを読み込めない")
+
+    pipeline.warm_up = broken  # type: ignore[method-assign]
+    w.start()  # 準備に失敗しても監視は始める
+    assert w._timer is not None and w._timer.isActive()
+    w.stop()
+
+    # 準備の途中で停止を求められたら、監視を始めない
+    pipeline2 = _FakePipeline()
+    w2 = _worker(monkeypatch, pipeline2, [])
+    pipeline2.warm_up = w2.request_stop  # type: ignore[method-assign]
+    w2.start()
+    assert w2._timer is not None and not w2._timer.isActive()
+    w2.stop()
 
 
 def test_worker_pause_skips_ticks(qtbot, monkeypatch) -> None:  # noqa: ANN001

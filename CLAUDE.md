@@ -72,7 +72,7 @@ assets/samples/      # 認識テスト用のスクリーンショットと label
 - 絶対パス・開発機固有の値をコードに書かない。保存先は `config.py` の platformdirs 経由
 - 画面座標は mss の物理ピクセルで扱い、保存する領域・位置は対象ウィンドウ／モニターに対する比率
 - `recognition/detector.py`（領域検出）と `recognition/ocr.py`（文字認識）は互いに依存しない
-- 外部サイトへのアクセスは `data/cache.py` 経由のみ（1 req/s、永続キャッシュ、プリフェッチ禁止）
+- 外部サイトへのアクセスは `data/cache.py` 経由のみ（ホストごとに 1 req/s、永続キャッシュ、プリフェッチ禁止）
 - セット表（`en_sets.json`）は起動時に main の最新版を 1 日 1 回取得する（`data/sets.py` の `refresh_en_sets()`）。形式を変えるときは配布済みアプリが読めることを保つ
 
 ## コーディング規約

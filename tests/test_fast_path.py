@@ -236,7 +236,7 @@ def test_fast_path_reads_remaining_boxes_before_giving_up(tmp_path: Path) -> Non
     ocr = _FakeOcr(boxes, {"name": "Riolu", "number": "DRI EN 081/182 Illus. Someone"})
     frame = np.zeros((1000, 800, 3), dtype=np.uint8)
     pipeline = _pipeline(tmp_path, ocr)
-    assert not pipeline.identify_fast(frame).ok  # 変化領域（全画面でない）では 3 段目は無い
+    assert not pipeline.identify_fast(frame).ok  # 切り出した領域（全画面でない）では 3 段目は無い
     result = pipeline.identify_fast(frame, full_frame=True)
     assert result.en_ref == CardRef("en", "DRI", "81")
     assert "ocr_rest" in result.timings_ms

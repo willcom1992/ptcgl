@@ -33,7 +33,7 @@ def build_services(cfg: AppConfig):  # noqa: ANN201 - 戻り値は (Pipeline, Ca
     detector = (
         ManualRegionDetector(manual) if cfg.capture.detection_mode == "manual" and manual else None
     )
-    ocr = OcrEngine(threads=cfg.ocr_threads or None)
+    ocr = OcrEngine(threads=cfg.ocr_threads or None, mem_arena=cfg.ocr_mem_arena)
     return Pipeline(repo, ocr=ocr, detector=detector), http
 
 

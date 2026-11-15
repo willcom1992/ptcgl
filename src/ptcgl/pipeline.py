@@ -40,6 +40,8 @@ from ptcgl.recognition.ocr import Box, OcrEngine, OcrLine, box_rect, crop_box
 log = logging.getLogger(__name__)
 
 NAME_MATCH_THRESHOLD = 70
+NAME_MATCH_STRONG = 90  # 分母が衝突する候補の名前がここまで一致したら、残りの候補は取りに行かない
+RECENT_SETS_SIZE = 8  # 直近に特定したセットコードを覚える件数（衝突する候補を試す順に使う）
 MATCH_CACHE_SIZE = 128  # 照合結果のメモリキャッシュ件数
 OCR_PASS1_WIDTH = 1600
 # 高速パス: 文字検出だけ行い、番号行らしい横長の箱だけ認識する
@@ -52,7 +54,7 @@ FAST_TIER2_MAX_ASPECT = 16.0
 FAST_TIER2_BOXES = 6
 FAST_TIER3_MAX_BOXES = 40  # 3 段目（残りすべて）の上限。全画面の検出は WQHD の盤面で 10〜50 箱
 FAST_NUMBER_MAX_HEIGHT = 0.035  # 番号行は小さい（画像高さに対する比率）。最低 20px
-FAST_DET_MAX_SIDE_REGION = 960  # 変化領域（カード 1 枚程度）の検出は縮小して行う
+FAST_DET_MAX_SIDE_REGION = 960  # 切り出した領域（カード 1 枚程度）の検出は縮小して行う
 FAST_DET_MAX_SIDE_FRAME = 1600  # 全画面
 # 小さな領域は OCR の前に拡大する。カードが画面幅の 2 割程度だと番号の文字が 8px しかなく、
 # 検出が途切れる（"056/" だけ読める）。長辺をこの長さまで拡大すると 14px 前後になる
@@ -148,6 +150,11 @@ class Pipeline:
         self._failed_rois: deque[tuple[CardBox, np.ndarray, float]] = deque(
             maxlen=FAILED_ROI_CACHE_SIZE
         )
+        self._recent_sets: list[str] = []  # 直近に特定した英語カードのセットコード（新しい順）
+
+    def warm_up(self) -> None:
+        """OCR モデルを先に読み込む（常駐モードの開始時に、最初のカードを待たせないため）。"""
+        self.ocr.warm_up(FAST_DET_MAX_SIDE_FRAME)
 
     # --- 英語カードの特定 ---------------------------------------------------
 
@@ -179,17 +186,29 @@ class Pipeline:
         texts = [t for t in [rec.name_en, *(ocr_texts or [])] if t and len(t) >= 3]
         if not texts:
             return None, f"分母 {rec.total} のセットが複数あり、名前も読み取れません"
+        # 直近に特定したセットから試し（同じデッキのカードは同じセットに偏る）、名前がほぼ一致したら
+        # 残りの候補は取りに行かない。対戦ログ（2026-11-15）で WHT のカードは初見のたびに
+        # CRI → BLK → WHT の 3 ページ（1 秒 1 回で 2.2 秒）を引いていた。
+        # 直近に無いセットは新しい順のまま。手元にあるページは一致の後でも比べるので、
+        # 候補のページが揃っていれば試す順に関係なく最も似た名前のセットに決まる。
+        # カード名は変わらないので、期限切れのページも取り直さずに使う
+        recent = {code: i for i, code in enumerate(self._recent_sets)}
+        candidates.sort(key=lambda s: recent.get(s.code, len(recent)))
         best: tuple[float, CardRef] | None = None
+        strong = False
         for s in candidates:
             ref = CardRef("en", s.code, rec.number)
+            if strong and not self.repo.has_cached_page(ref):
+                continue
             try:
-                page = self.repo.get_card_page(ref)
+                page = self.repo.get_card_page(ref, allow_stale=True)
             except Exception as exc:
                 log.debug("候補 %s を取得できません: %s", ref, exc)
                 continue
             score = max(fuzz.ratio(t.lower(), page.name.lower()) for t in texts)
             if best is None or score > best[0]:
                 best = (score, ref)
+            strong = strong or score >= NAME_MATCH_STRONG
         if best is None or best[0] < NAME_MATCH_THRESHOLD:
             return None, f"分母 {rec.total} の候補とカード名が一致しません"
         return best[1], f"名前の類似度 {best[0]:.0f} で {best[1].set_code} を選択"
@@ -866,10 +885,19 @@ class Pipeline:
             return result
         return self._finish(result, ref, reason)
 
+    def _remember_set(self, set_code: str) -> None:
+        """特定できた英語カードのセットを、直近の一覧の先頭に置く。"""
+        if set_code in self._recent_sets:
+            self._recent_sets.remove(set_code)
+        self._recent_sets.insert(0, set_code)
+        del self._recent_sets[RECENT_SETS_SIZE:]
+
     def _finish(self, result: IdentifyResult, ref: CardRef, reason: str) -> IdentifyResult:
         """英語カードが決まった後の日本語照合（共通の終端処理）。"""
         log.info("英語カード特定: %s (%s)", ref, reason)
         sub = self.identify_ref(ref)
+        if sub.match is not None:  # 実在したカードのセットだけ覚える（番号の読み違いは覚えない）
+            self._remember_set(ref.set_code)
         result.en_ref = ref
         result.match = sub.match
         result.error = sub.error
