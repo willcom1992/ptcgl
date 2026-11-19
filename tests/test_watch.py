@@ -183,6 +183,122 @@ def test_watcher_unstable_failure_then_stable_frame_is_not_delayed() -> None:
     assert w.decide(_frame(200)).recognize is True
 
 
+def test_watcher_reports_time_since_change_and_difference_from_last_empty_screen() -> None:
+    now = [100.0]
+    w = FrameWatcher(clock=lambda: now[0])
+    board = _frame(40)
+    card = _frame_with_card(40, 220)
+    w.decide(board)
+
+    # カードが出た: 変化を検知した時刻から数える。「カードの無い盤面」の記憶はまだ無い
+    d = w.decide(card)
+    assert d.recognize and d.changed_for_s == 0.0 and d.empty_diff is None
+    w.mark_recognized(card, found=True)
+
+    # カードを閉じて盤面に戻り、静止して認識に失敗 → その画面を「カードの無い盤面」として覚える
+    now[0] = 101.0
+    assert w.decide(board).recognize is True  # 動いている最中の扱い（直前のフレームと違う）
+    w.mark_recognized(board, found=False)  # 基準は据え置き
+    now[0] = 101.25
+    d = w.decide(board)
+    assert d.recognize and d.stable
+    assert d.changed_for_s == pytest.approx(0.25)  # 最初に変化を検知してからの時間
+    w.mark_recognized(board, found=False)
+
+    # 次のカードを読んだ後、また同じ盤面に戻った: 覚えた盤面との差分はほぼ 0
+    for _ in range(STABLE_FAILURE_WAIT_TICKS):
+        now[0] += 0.25
+        d = w.decide(card)
+    assert d.recognize and d.empty_diff is not None and d.empty_diff > w.change_threshold
+    w.mark_recognized(card, found=True)
+    now[0] += 0.25
+    d = w.decide(board)
+    assert d.recognize and d.empty_diff == pytest.approx(0.0)
+    assert d.changed_for_s == 0.0  # 成功で基準が変わったので数え直す
+
+
+def test_watcher_recheck_cuts_the_wait_short_when_the_screen_is_still() -> None:
+    w = FrameWatcher()
+    board = _frame(40)
+    card = _frame_with_card(40, 220)
+    w.decide(board)
+    w.decide(_frame(120))
+    w.mark_recognized(_frame(120), found=False)  # 動いている最中の失敗
+    w.decide(_frame(120))
+    w.mark_recognized(_frame(120), found=False)  # 静止での失敗 → 次の変化は少し待つ
+
+    # カードが出た: 従来どおり 1 ティック目は見送るが、切り上げの候補になる
+    d = w.decide(card)
+    assert d.recognize is False and d.pending is True
+    # 少し後に撮り直してもまだ動いている → 何も変えない（次のティックが判定する）
+    d = w.recheck(_frame_with_card(40, 150))
+    assert d.recognize is False
+    # 撮り直しても同じ画面 → 次のティックを待たずに、静止したフレームとして読む
+    d = w.recheck(card)
+    assert d.recognize and d.stable and d.early
+    w.mark_recognized(card, found=True)
+    assert w.decide(card).recognize is False
+
+
+def test_watcher_recheck_ignores_a_screen_that_went_back_to_the_reference() -> None:
+    w = FrameWatcher()
+    board = _frame(40)
+    w.decide(board)
+    w.decide(_frame(120))
+    w.mark_recognized(_frame(120), found=False)
+    w.decide(_frame(120))
+    w.mark_recognized(_frame(120), found=False)
+    assert w.decide(_frame_with_card(120, 220)).pending is True
+    # 一瞬だけ変わって元に戻った画面は読まない
+    assert w.recheck(_frame(120)).recognize is False
+    assert w.recheck(_frame(120)).pending is False
+
+
+def test_session_rechecks_after_an_abort_instead_of_waiting_a_tick(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(watch_mod, "CANCEL_CHECK_INTERVAL_S", 0.0)
+    fake = _Fake()
+    calls = 0
+
+    def identify_fast(frame: np.ndarray, full_frame: bool = False, cancel=None) -> IdentifyResult:  # noqa: ANN001
+        nonlocal calls
+        calls += 1
+        if calls == 1 and cancel():
+            return IdentifyResult(error="画面が変わったため中断", cancelled=True)
+        return IdentifyResult(error="番号行が見つかりません（高速パス）")
+
+    slept: list[float] = []
+    card = _frame_with_card(40, 220)
+    # 基準 → 演出中のフレーム（認識開始）→ 撮り直しでカードが出ている（中断）
+    # → 次のティックのフレーム → その 0.1 秒後の撮り直し（同じ画面）→ 中断判定の撮り直し
+    fake.frames = [_frame(40), _frame(120), card, card, card, card]
+    s = WatchSession(
+        fake.find,
+        fake.refresh,
+        fake.grab,
+        None,
+        identify_fast=identify_fast,
+        settle_recheck_s=0.1,
+        sleep=slept.append,
+    )
+    s.step()
+    assert s.step().kind == "aborted"
+    # 中断の直後のティックは「動いている」扱いで間隔待ちになるが、撮り直して止まっていれば読む
+    ev = s.step()
+    assert ev.kind == "result" and ev.early is True and ev.stable is True
+    assert slept == [0.1] and calls == 2
+
+
+def test_session_does_not_recheck_by_default() -> None:
+    fake = _Fake()
+    fake.frames = [_frame(40), _frame(120), _frame(120), _frame_with_card(120, 220)]
+    s = fake.session()
+    s.step()
+    s.step()  # 動いている最中の失敗
+    s.step()  # 静止での失敗
+    assert s.step().kind == "idle"  # 待ち。撮り直さない（フレームを余分に消費しない）
+    assert not fake.frames
+
+
 def test_watcher_reset_forgets_history() -> None:
     w = FrameWatcher()
     w.decide(_frame(40))

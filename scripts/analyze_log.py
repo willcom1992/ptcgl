@@ -28,11 +28,13 @@ from ptcgl.config import data_dir  # noqa: E402
 _RESULT_RE = re.compile(
     r"^(?P<ts>\S+ \S+) INFO ptcgl\.ui\.worker: 認識 (?P<ms>\d+)ms ok=(?P<ok>\w+) en=(?P<en>.*?) "
     r"region=(?P<region>\S+) (?:stable=(?P<stable>\w+) )?(?:bg=(?P<bg>\d+) )?"
+    r"(?:since_change=(?P<since>\d+) )?(?:empty_diff=(?P<empty>\S+) )?(?:early=(?P<early>\d) )?"
     r"timings=(?P<timings>\{.*?\}) error=(?P<error>.*)$"
 )
 _ABORT_RE = re.compile(
     r"^(?P<ts>\S+ \S+) INFO ptcgl\.ui\.worker: 認識を中断 (?P<ms>\d+)ms.*?"
-    r"(?:bg=(?P<bg>\d+) )?timings=(?P<timings>\{.*?\})"
+    r"(?:bg=(?P<bg>\d+) )?(?:since_change=(?P<since>\d+) )?(?:empty_diff=(?P<empty>\S+) )?"
+    r"(?:early=(?P<early>\d) )?timings=(?P<timings>\{.*?\})"
     r"(?: .*diff=(?P<diff>[\d.]+) text_diff=(?P<text_diff>\S+))?$"
 )
 _ROI_RE = re.compile(
@@ -43,6 +45,12 @@ _ROI_OK_RE = re.compile(
     r"HP バッジ領域の拡大読み直しで番号を発見: .*（記憶との差分 (?P<diff>None|\d+)）"
 )
 _TS_FORMAT = "%Y-%m-%d %H:%M:%S,%f"
+# 「カードの無い盤面」と同じ画面とみなす差分（config の capture.change_threshold の既定値）
+_EMPTY_SAME_DIFF = 4.0
+
+
+def _empty_diff(text: str | None) -> float | None:
+    return None if text in (None, "-") else float(text)
 
 
 def _diff_bucket(d: float | None) -> str:
@@ -93,6 +101,9 @@ def main(argv: list[str] | None = None) -> int:
     roi_ms: list[float] = []
     roi_diffs: Counter[str] = Counter()  # 記憶との差分の分布
     roi_ok_diffs: Counter[str] = Counter()  # 読めた領域の、記憶との差分の分布
+    # 各試行の (直近の「静止して失敗した画面」との差分, 結果, 所要 ms)
+    empty_attempts: list[tuple[float | None, str, int]] = []
+    early_outcomes: Counter[str] = Counter()  # 待ちを切り上げて認識した試行の結果
     for line in args.log.read_text(encoding="utf-8", errors="replace").splitlines():
         if args.since and line[: len(args.since)] < args.since:
             continue
@@ -103,16 +114,25 @@ def main(argv: list[str] | None = None) -> int:
                     "ts": datetime.strptime(m["ts"], _TS_FORMAT),
                     "ms": int(m["ms"]),
                     "ok": m["ok"] == "True",
+                    "en": m["en"],
                     "stable": m["stable"],
                     "timings": ast.literal_eval(m["timings"]),
                     "error": m["error"],
+                    "since": None if m["since"] is None else int(m["since"]),
                 }
             )
             background_changes += int(m["bg"] or 0)
+            outcome = "成功" if m["ok"] == "True" else "失敗"
+            empty_attempts.append((_empty_diff(m["empty"]), outcome, int(m["ms"])))
+            if m["early"] == "1":
+                early_outcomes[outcome] += 1
             continue
         m = _ABORT_RE.match(line)
         if m:
             aborts.append(int(m["ms"]))
+            empty_attempts.append((_empty_diff(m["empty"]), "中断", int(m["ms"])))
+            if m["early"] == "1":
+                early_outcomes["中断"] += 1
             background_changes += int(m["bg"] or 0)
             if m["diff"]:
                 text_diff = None if m["text_diff"] == "-" else float(m["text_diff"])
@@ -165,6 +185,40 @@ def main(argv: list[str] | None = None) -> int:
         # 成功側の差分が省略のしきい値（FAILED_ROI_MAX_DIFF）より大きければ、しきい値は安全
         print(f"HP バッジ領域の読み直し（成功）: {sum(roi_ok_diffs.values())} 回")
         print("  記憶との差分:", dict(roi_ok_diffs.most_common()))
+
+    # 画面が変わり始めてから表示が切り替わるまで（直前と違うカードを認識できた回）
+    switches: list[int] = []
+    shown: str | None = None
+    for r in results:
+        if r["ok"]:
+            if r["en"] != shown and r["since"] is not None:
+                switches.append(r["since"])
+            shown = r["en"]
+    if switches:
+        print(
+            f"\n表示切替 {len(switches)} 回: 画面の変化を検知してから表示まで"
+            f" 中央値 {statistics.median(switches):.0f} ms  p90 {percentile(switches, 0.9):.0f} ms"
+            "（直前のカードを閉じてから次を出すまでの間も含む）"
+        )
+
+    # カードを閉じて元の盤面に戻っただけの画面を認識し直していないか。成功が混ざっていれば、
+    # 「同じ画面なら認識を省く」ことはできない
+    same = [a for a in empty_attempts if a[0] is not None and a[0] < _EMPTY_SAME_DIFF]
+    if any(a[0] is not None for a in empty_attempts):
+        outcome = Counter(kind for _, kind, _ in same)
+        spent = sum(ms for _, _, ms in same) / 1000
+        print(
+            f"直近の「静止して失敗した画面」と同じ画面（差分 {_EMPTY_SAME_DIFF:.0f} 未満）での試行:"
+            f" {len(same)} 回 / 全 {len(empty_attempts)} 回, 合計 {spent:.0f} 秒,"
+            f" 内訳 {dict(outcome.most_common())}"
+        )
+
+    if early_outcomes:
+        # 止まった画面を次のティックより前に読んだ試行。失敗ばかりなら、演出の短い静止を拾っている
+        print(
+            f"待ちを切り上げた試行（画面が止まったので次のティックを待たなかった）:"
+            f" {sum(early_outcomes.values())} 回, 内訳 {dict(early_outcomes.most_common())}"
+        )
 
     print("\n経路別（成功した認識）:")
     by_path: dict[str, list[float]] = defaultdict(list)

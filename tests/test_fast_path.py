@@ -278,3 +278,87 @@ def test_fast_path_stops_when_cancelled_between_stages(tmp_path: Path) -> None:
     assert all(0.0 <= b.rx <= 1.0 and 0.0 < b.rw <= 1.0 for b in seen[0])
     assert ocr.detect_calls == [1600]  # 番号行の段階だけ行い、HP バッジの段階に進まない
     assert "hp_badge" not in result.timings_ms
+
+
+@pytest.mark.parametrize(
+    ("text", "is_badge"),
+    [
+        ("80", True),
+        ("110", True),
+        ("+280", True),
+        ("Carvanha 70", True),
+        ("HP70", True),
+        ("Tang813", False),  # 英字に数字が続くプレイヤー名
+        ("19:02", False),  # 残り時間
+        ("076/132", False),  # 番号行
+    ],
+)
+def test_trailing_hp_pattern(text: str, is_badge: bool) -> None:
+    from ptcgl.pipeline import _TRAILING_HP_RE
+
+    assert bool(_TRAILING_HP_RE.search(text)) is is_badge
+
+
+def test_hp_badge_rois_prefer_badges_with_a_name_of_similar_height(tmp_path: Path) -> None:
+    # 盤面のバッジ（大きいが名前は小さい）より、印刷どおりのカード（名前と HP が同じ高さ）を先に
+    from ptcgl.recognition.ocr import OcrLine
+
+    boxes = {
+        "board_hp": _box(1300, 300, 1360, 340),  # 高さ 40
+        "board_name": _box(1180, 310, 1260, 326),  # 高さ 16（0.4 倍）
+        "card_hp": _box(540, 330, 590, 362),  # 高さ 32
+        "card_name": _box(280, 330, 410, 366),  # 高さ 36（同じくらい）
+    }
+    ocr = _FakeOcr(boxes, {"board_hp": "80", "card_hp": "70"})
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    pipeline = _pipeline(tmp_path, ocr)
+    hp_lines = [
+        OcrLine("80", 0.9, boxes["board_hp"]),
+        OcrLine("70", 0.9, boxes["card_hp"]),
+    ]
+    rois = pipeline._hp_badge_rois(frame, hp_lines, list(boxes.values()))
+    assert [named for _, named in rois] == [True, False]
+    # 先頭はカードのバッジ（右端 590 px）から推定した領域: 左端がバッジの左側にある
+    first = rois[0][0]
+    assert first.rx * 2560 < 540 < (first.rx + first.rw) * 2560 < 1000
+    # 名前の箱が無ければ大きい順に戻る
+    rois = pipeline._hp_badge_rois(frame, hp_lines, [boxes["board_hp"], boxes["card_hp"]])
+    assert [named for _, named in rois] == [False, False]
+    assert (rois[0][0].rx + rois[0][0].rw) * 2560 > 1300
+
+
+def test_fast_path_moves_on_to_later_hp_badge_candidates_after_failures(tmp_path: Path) -> None:
+    # 記憶で省いた候補は読み直しの数に入れず、次の候補を読む。ただし 3 番目以降に進むのは
+    # 名前つき（印刷どおりのカードらしい）候補だけで、盤面のバッジ（名前なし）は読まない
+    boxes = {
+        "label": _box(60, 160, 180, 180),
+        "hp1": _box(1200, 100, 1300, 130),  # 高さ 30（HP バッジアンカーの 35px 未満）
+        "name1": _box(1000, 102, 1150, 128),
+        "hp2": _box(700, 400, 790, 428),
+        "name2": _box(500, 402, 660, 426),
+        "hp3": _box(300, 650, 380, 676),
+        "name3": _box(100, 652, 270, 674),
+        "hp4": _box(1000, 800, 1070, 824),  # 名前なし（盤面のバッジ）
+    }
+    texts = {
+        "label": "Basic",
+        "hp1": "110",
+        "name1": "Riolu",
+        "hp2": "80",
+        "name2": "Pikachu",
+        "hp3": "70",
+        "name3": "Eevee",
+        "hp4": "60",
+    }
+    ocr = _FakeOcr(boxes, texts)
+    frame = np.zeros((1000, 1600, 3), dtype=np.uint8)
+    pipeline = _pipeline(tmp_path, ocr)
+    first = pipeline.identify_fast(frame, full_frame=True)
+    assert not first.ok and first.hp_badge_rois == 4
+    assert len(ocr.detect_calls) == 3  # 全画面 + 名前つきの上位 2 候補（hp1, hp2）
+    second = pipeline.identify_fast(frame, full_frame=True)
+    assert not second.ok and second.hp_badge_rois == 4
+    assert len(ocr.detect_calls) == 5  # 上位 2 候補は記憶で省き、名前つきの hp3 を読む
+    third = pipeline.identify_fast(frame, full_frame=True)
+    assert not third.ok
+    assert len(ocr.detect_calls) == 6  # 残る hp4 は名前なしの 3 番目以降なので読まない

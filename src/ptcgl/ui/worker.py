@@ -22,9 +22,14 @@ from ptcgl.capture.window import (
 )
 from ptcgl.config import AppConfig
 from ptcgl.pipeline import Pipeline
-from ptcgl.watch import FrameWatcher, WatchSession
+from ptcgl.watch import SETTLE_RECHECK_S, FrameWatcher, WatchSession
 
 log = logging.getLogger(__name__)
+
+
+def _format_diff(value: float | None) -> str:
+    """ログ用。差分の記憶が無いときは "-"。"""
+    return "-" if value is None else f"{value:.1f}"
 
 
 class RecognitionWorker(QObject):
@@ -63,6 +68,7 @@ class RecognitionWorker(QObject):
                 stable_threshold=config.capture.stable_threshold,
             ),
             on_status=self.status_changed.emit,
+            settle_recheck_s=SETTLE_RECHECK_S,
         )
         self._pipeline.on_progress = self.status_changed.emit
 
@@ -177,13 +183,17 @@ class RecognitionWorker(QObject):
         if event.kind == "result" and event.result is not None:
             r = event.result
             log.info(
-                "認識 %.0fms ok=%s en=%s region=%s stable=%s bg=%d timings=%s error=%s",
+                "認識 %.0fms ok=%s en=%s region=%s stable=%s bg=%d since_change=%.0f"
+                " empty_diff=%s early=%d timings=%s error=%s",
                 event.elapsed_ms,
                 r.ok,
                 r.en_ref,
                 f"{event.region.rw * event.region.rh:.2f}" if event.region else "full",
                 event.stable,
                 event.background_changes,
+                event.since_change_ms,
+                _format_diff(event.empty_diff),
+                event.early,
                 {k: round(v) for k, v in r.timings_ms.items()},
                 r.error,
             )
@@ -193,10 +203,14 @@ class RecognitionWorker(QObject):
         elif event.kind == "aborted":
             timings = event.result.timings_ms if event.result is not None else {}
             log.info(
-                "認識を中断 %.0fms（画面が変化）stable=%s bg=%d timings=%s %s",
+                "認識を中断 %.0fms（画面が変化）stable=%s bg=%d since_change=%.0f empty_diff=%s"
+                " early=%d timings=%s %s",
                 event.elapsed_ms,
                 event.stable,
                 event.background_changes,
+                event.since_change_ms,
+                _format_diff(event.empty_diff),
+                event.early,
                 {k: round(v) for k, v in timings.items()},
                 event.message,
             )

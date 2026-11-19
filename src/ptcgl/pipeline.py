@@ -64,10 +64,14 @@ FAST_UPSCALE_MAX = 2.5
 # HP バッジ（大きな数字）からカード領域を推定するときの箱の条件
 FAST_HP_MIN_HEIGHT = 0.018  # 画像高さに対する比率
 FAST_HP_MAX_ASPECT = 12.0  # 名前バーと結合した箱も拾う
-FAST_HP_MAX_TRIES = 2
+FAST_HP_MAX_TRIES = 2  # 1 回の認識で実際に拡大して読み直す領域の数（記憶で省いた候補は数えない）
 FAST_HP_CARD_HEIGHT_RATIO = 18.0
 FAST_HP_MAX_CANDIDATES = 16
 FAST_HP_NAME_MAX_GAP = 0.25  # 名前行の右端から HP バッジまでの最大間隔（フレーム幅比）
+# 印刷どおりのカード（手札ホバー・左に出る大きな表示）では名前と HP の数字が同じ大きさで並ぶ。
+# バッジの左にこの比率以上の高さの箱があれば、盤面のポケモン（名前は小さく、バッジだけ大きい）より
+# 先に読み直す
+FAST_HP_NAME_MIN_HEIGHT_RATIO = 0.8
 # 失敗した HP バッジ領域の記憶（位置の許容差は比率、見た目の差は縮小グレースケールの平均絶対差分）
 FAILED_ROI_CACHE_SIZE = 16
 FAILED_ROI_TTL_S = 120.0  # これより古い記憶は使わない（盤面はターンごとに変わる）
@@ -75,8 +79,9 @@ FAILED_ROI_POS_TOLERANCE = 0.01
 # 対戦ログ（2026-11-12）: 盤面の演出で差分 10〜20 の領域が 105 件あり、読み直しても番号は無かった
 FAILED_ROI_MAX_DIFF = 20.0
 FAILED_ROI_THUMB_SIZE = (24, 32)
-# 2〜3 桁の数字で終わる（HP バッジ）。"39:00" のタイマーや "076/132" の番号は除く
-_TRAILING_HP_RE = re.compile(r"(?<![\d/:])(\d{2,3})\s*$")
+# 2〜3 桁の数字で終わる（HP バッジ）。"39:00" のタイマーや "076/132" の番号、"Tang813" のように
+# 英字に数字が続くプレイヤー名は除く（"HP70" のように HP が直前に付くのは許す）
+_TRAILING_HP_RE = re.compile(r"(?:^|(?<=[^\dA-Za-z/:])|(?<=HP))(\d{2,3})\s*$")
 # パス 2 はまず領域の下帯（セットコード・番号がある）だけを OCR し、セットコードで確定できたら
 # そこで終える。確定できないとき（コードが読めない・分母が衝突）だけ領域全体を読んで名前を使う。
 # 領域はアンカーの番号行から上へ推定するため、番号行は常に下端付近にある
@@ -457,15 +462,33 @@ class Pipeline:
             result.timings_ms["hp_badge"] = (time.perf_counter() - t2) * 1000
             if found is not None:
                 return found
-            # b. HP バッジからカード領域を推定し、拡大して番号を読み直す（小さな表示）
+            # b. HP バッジからカード領域を推定し、拡大して番号を読み直す（小さな表示）。
+            # 候補は順に見て、最近失敗した領域は（費用がかからないので）数に入れずに飛ばし、
+            # 実際に読み直すのは FAST_HP_MAX_TRIES 件まで。対戦ログ（2026-11-19）: 左に出る大きな
+            # 表示のバッジは盤面のバッジより小さく 3 番目の候補で、上位 2 件が記憶で省かれても
+            # 3 番目を読まずに失敗し続けていた
             t3 = time.perf_counter()
-            rois = self._hp_badge_rois(frame_bgr, hp_lines)
+            rois = self._hp_badge_rois(frame_bgr, hp_lines, boxes)
             result.hp_badge_rois = len(rois)
             roi_diffs: list[float | None] = []  # 記憶した失敗領域との差分（None は記憶なし）
-            for roi in rois:
+            tried = 0
+            for i, (roi, named) in enumerate(rois):
+                if tried >= FAST_HP_MAX_TRIES:
+                    break
+                if i >= FAST_HP_MAX_TRIES and not named:
+                    # 上位の候補が記憶で省かれた後に進むのは、名前つき（印刷どおりのカードらしい）
+                    # 候補だけ。盤面のバッジを 3 つ目以降まで読むと失敗 1 回が 0.3 秒延びる
+                    # （対戦ログ 2026-11-19: 候補 3.1 件/回、読み直し 1.1 件/回）
+                    continue
+                diff = self._failed_roi_difference(frame_bgr, roi)
+                roi_diffs.append(diff)
+                if self._is_remembered_failure(diff):
+                    log.debug("最近失敗した HP バッジ領域なので省略: %s diff=%.1f", roi, diff)
+                    continue
                 if self._cancelled(cancel, result, text_boxes):
                     return result
-                sub = self._identify_roi(frame_bgr, roi, roi_diffs)
+                tried += 1
+                sub = self._read_roi(frame_bgr, roi, diff)
                 if sub is not None:
                     for key, value in result.timings_ms.items():
                         sub.timings_ms.setdefault(f"frame_{key}", value)
@@ -473,12 +496,13 @@ class Pipeline:
                     return sub
             result.timings_ms["hp_roi"] = (time.perf_counter() - t3) * 1000
             if rois:
-                # 失敗領域の記憶がどれだけ効いているかを残す（しきい値の調整材料）
-                skipped = sum(1 for d in roi_diffs if d is not None and d < FAILED_ROI_MAX_DIFF)
+                # 失敗領域の記憶がどれだけ効いているかを残す（しきい値の調整材料）。
+                # 件数は見た候補の数（読んだ + 省いた）。候補の総数は hp_badge_rois
+                skipped = sum(1 for d in roi_diffs if self._is_remembered_failure(d))
                 log.info(
                     "HP バッジ領域の拡大読み直しで番号なし: %d 件"
                     "（省略 %d, 記憶との差分 %s, %.0fms）",
-                    len(rois),
+                    len(roi_diffs),
                     skipped,
                     [None if d is None else round(d) for d in roi_diffs],
                     result.timings_ms["hp_roi"],
@@ -562,9 +586,20 @@ class Pipeline:
         diff = self._failed_roi_difference(frame_bgr, roi)
         if diffs is not None:
             diffs.append(diff)
-        if diff is not None and diff < FAILED_ROI_MAX_DIFF:
+        if self._is_remembered_failure(diff):
             log.debug("最近失敗した HP バッジ領域なので省略: %s diff=%.1f", roi, diff)
             return None
+        return self._read_roi(frame_bgr, roi, diff)
+
+    @staticmethod
+    def _is_remembered_failure(diff: float | None) -> bool:
+        """記憶した失敗領域との差分が、同じ見た目とみなす範囲か。"""
+        return diff is not None and diff < FAILED_ROI_MAX_DIFF
+
+    def _read_roi(
+        self, frame_bgr: np.ndarray, roi: CardBox, diff: float | None
+    ) -> IdentifyResult | None:
+        """領域を拡大して番号を読み直す（記憶の確認はしない）。`diff` はログ用。"""
         sub = self.identify_fast(crop(frame_bgr, roi), _depth=1)
         if sub.ok:
             sub.card_box = to_frame_box(sub.card_box, roi)
@@ -679,35 +714,49 @@ class Pipeline:
         result.en_candidates = refs
         return self._finish(result, refs[0], reason), None
 
-    def _hp_badge_rois(self, frame_bgr: np.ndarray, hp_lines: list[OcrLine]) -> list[CardBox]:
+    def _hp_badge_rois(
+        self, frame_bgr: np.ndarray, hp_lines: list[OcrLine], boxes: Sequence[Box] = ()
+    ) -> list[tuple[CardBox, bool]]:
         """大きな数字で終わる箱（HP バッジ。名前バーと結合していることもある）からカード領域を推定。
 
         拡大表示のカードは左上に名前、右上に HP バッジがある。バッジの右端からカード幅ぶん左、
-        下にカード高さぶんの矩形を、バッジの大きい順に返す。
+        下にカード高さぶんの矩形を、「バッジの左に同じくらいの高さの箱（印刷どおりのカードの
+        名前）があるか」と組にして返す。順は名前つきを先に、あとはバッジの大きい順。盤面の
+        ポケモンは名前が小さくバッジだけが大きいので後ろになる（対戦ログ 2026-11-19: 左に出る
+        大きな表示のバッジは 34 px で、盤面のバッジ 38 px より小さかった）。
         場のカードの HP バッジも候補に入るため、呼び出し側は順に試す。
         """
         h, w = frame_bgr.shape[:2]
-        rois: list[CardBox] = []
+        rects = [box_rect(b) for b in boxes]
+        scored: list[tuple[bool, float, CardBox]] = []
         for ln in hp_lines:
             if not _TRAILING_HP_RE.search(ln.text):
                 continue
             x0, y0, x1, y1 = box_rect(ln.box)
             bh = y1 - y0
+            cy = (y0 + y1) / 2
+            named = any(
+                bx1 <= x0
+                and x0 - bx1 < FAST_HP_NAME_MAX_GAP * w
+                and abs((by0 + by1) / 2 - cy) < bh
+                and (by1 - by0) >= bh * FAST_HP_NAME_MIN_HEIGHT_RATIO
+                for bx0, by0, bx1, by1 in rects
+            )
             # バッジ高さに対するカード高さは表示の種類で 11〜18 倍。大きめに取る
             card_h = bh * FAST_HP_CARD_HEIGHT_RATIO
             card_w = card_h * CARD_ASPECT
             left = max(x1 - card_w * 1.15, 0.0)
             top = max(y0 - card_h * 0.06, 0.0)
-            rois.append(
-                CardBox(
-                    left / w,
-                    top / h,
-                    min(card_w * 1.3, w - left) / w,
-                    min(card_h * 1.15, h - top) / h,
-                    0.8,
-                )
+            roi = CardBox(
+                left / w,
+                top / h,
+                min(card_w * 1.3, w - left) / w,
+                min(card_h * 1.15, h - top) / h,
+                0.8,
             )
-        return rois[:FAST_HP_MAX_TRIES]
+            scored.append((named, bh, roi))
+        scored.sort(key=lambda t: (not t[0], -t[1]))
+        return [(roi, named) for named, _, roi in scored]
 
     # 失敗した HP バッジ領域の記憶。盤面のポケモンの HP バッジは演出のたびに候補になるが、
     # 位置も見た目も変わらないので、同じ場所・同じ見た目なら拡大して読み直さない

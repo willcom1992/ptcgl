@@ -48,6 +48,9 @@ MAX_BACKOFF_TICKS = 40
 STABLE_FAILURE_WAIT_TICKS = 2
 WINDOW_SEARCH_EVERY_TICKS = 8  # PTCGL が見つからない間は 8 ティック（既定 2 秒）に 1 回だけ探す
 CANCEL_CHECK_INTERVAL_S = 0.15  # 中断判定のための撮り直しは最短でもこの間隔を空ける
+# 待ちの途中で撮り直して、画面が止まっているか確かめるまでの時間（`FrameWatcher.recheck()`）。
+# この間に変わらなければ次のティック（既定 250 ms 後）を待たずに読む
+SETTLE_RECHECK_S = 0.1
 # 文字の箱の中の差分は change_threshold のこの倍率以上で「カードが消えた」とみなす。
 # ホロ加工の光や浮遊の演出は箱の中でも 4〜15 程度の差分を出す（対戦ログ）。カードが消えれば 30 以上
 CANCEL_TEXT_DIFF_RATIO = 4.0
@@ -114,14 +117,27 @@ class Decision:
     stable: bool = True
     # 変化した領域（ログ用。認識は常に全画面で行う）。None は画面の大半が変わった
     region: CardBox | None = None
+    # 以下は計測用（ログに残すだけで、判定には使わない）
+    changed_for_s: float = 0.0  # 基準フレームとの違いを最初に検知してからの秒数
+    # 直近の「静止して認識に失敗した画面」（カードの無い盤面）との差分。記憶が無ければ None
+    empty_diff: float | None = None
+    # 画面は基準から変わっているが、待ちの途中なので見送った（`recheck()` で切り上げられる）
+    pending: bool = False
+    early: bool = False  # `recheck()` で待ちを切り上げて認識する
 
 
 class FrameWatcher:
     """フレーム列から「認識すべき瞬間」を判定する。変化した領域もログ用に求める。"""
 
-    def __init__(self, change_threshold: float = 4.0, stable_threshold: float = 1.5) -> None:
+    def __init__(
+        self,
+        change_threshold: float = 4.0,
+        stable_threshold: float = 1.5,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.change_threshold = change_threshold
         self.stable_threshold = stable_threshold
+        self._clock = clock
         self._reference: np.ndarray | None = None  # 最後に認識した（または基準にした）フレーム
         self._previous: np.ndarray | None = None
         self._ticks_since_attempt = 0
@@ -129,6 +145,10 @@ class FrameWatcher:
         self._unstable_failures = 0  # 静止しないまま認識して失敗した連続回数
         self._stable_failures = 0  # 静止した画面で認識して失敗した連続回数
         self._last_decision_stable = True
+        # 計測用。カードを閉じて元の盤面に戻っただけの画面を認識し直しているか（失敗 1 回 0.7 秒）、
+        # 画面が変わり始めてから表示までどれだけかかっているかを、ログから調べるために持つ
+        self._changed_at: float | None = None  # 基準フレームとの違いを最初に検知した時刻
+        self._empty: np.ndarray | None = None  # 直近の、静止して認識に失敗した画面
 
     def reset(self) -> None:
         self._reference = None
@@ -138,6 +158,8 @@ class FrameWatcher:
         self._unstable_failures = 0
         self._stable_failures = 0
         self._last_decision_stable = True
+        self._changed_at = None
+        self._empty = None
 
     @property
     def unstable_limit(self) -> int:
@@ -163,23 +185,61 @@ class FrameWatcher:
             return Decision(recognize=False)
         if frame_difference(self._reference, thumb) < self.change_threshold:
             self._ticks_since_change = 0
+            self._changed_at = None
             return Decision(recognize=False)
         self._ticks_since_change += 1
+        now = self._clock()
+        if self._changed_at is None:
+            self._changed_at = now
         stable = previous is not None and (
             frame_difference(previous, thumb) < self.stable_threshold
         )
         # 静止画面での失敗が続いていれば、画面が変わってから少し待つ（動いていても静止していても）。
         # 動いている最中の失敗は前回の試行から動いている間だけ待ち、静止した瞬間は待たずに読む
         if self._ticks_since_change < self.stable_limit:
-            return Decision(recognize=False, stable=stable)
+            return Decision(recognize=False, stable=stable, pending=True)
         if not stable and self._ticks_since_attempt < self.unstable_limit:
+            return Decision(recognize=False, stable=False, pending=True)
+        return self._attempt(thumb, stable)
+
+    def recheck(self, frame_bgr: np.ndarray) -> Decision:
+        """待っているティックの途中で撮り直したフレームを見て、画面が止まっていれば待ちを切り上げる。
+
+        `decide()` が `pending` を返した直後（SETTLE_RECHECK_S 後）に呼ぶ。直前のティックの
+        フレームから変わっていなければ、次のティックを待たずに認識する。動いていれば何も変えない
+        （次のティックが従来どおり判定する）。
+
+        対戦ログ（2026-11-17、試行 1974 回）: 静止画面での失敗の後は 1 ティック待ってから読むが、
+        そこで読めた 120 回のうち 73 回は待つ前と同じ画面だった（カードは変化を検知した時点で
+        出終わっていた）。また認識の間はティックが進まないので、中断・失敗の直後のティックは必ず
+        「動いている」扱いになり、止まった画面でも次のティックまで待っていた。
+        """
+        previous = self._previous
+        if self._reference is None or previous is None or self._changed_at is None:
+            return Decision(recognize=False)
+        thumb = _thumbnail(frame_bgr)
+        if frame_difference(self._reference, thumb) < self.change_threshold:
+            return Decision(recognize=False)  # 基準の画面に戻った。次のティックが扱う
+        if frame_difference(previous, thumb) >= self.stable_threshold:
             return Decision(recognize=False, stable=False)
+        return self._attempt(thumb, stable=True, early=True)
+
+    def _attempt(self, thumb: np.ndarray, stable: bool, early: bool = False) -> Decision:
+        """認識すると決めたときの状態更新と、ログ用の計測値。"""
+        assert self._reference is not None and self._changed_at is not None
         region = changed_region(self._reference, thumb)
         if region is not None and region.rw * region.rh > MAX_REGION_AREA:
             region = None
         self._ticks_since_attempt = 0
         self._last_decision_stable = stable
-        return Decision(recognize=True, stable=stable, region=region)
+        return Decision(
+            recognize=True,
+            stable=stable,
+            region=region,
+            changed_for_s=self._clock() - self._changed_at,
+            empty_diff=None if self._empty is None else frame_difference(self._empty, thumb),
+            early=early,
+        )
 
     def should_recognize(self, frame_bgr: np.ndarray) -> bool:
         return self.decide(frame_bgr).recognize
@@ -189,12 +249,15 @@ class FrameWatcher:
         if found:
             self._reference = _thumbnail(frame_bgr)
             self._ticks_since_change = 0
+            self._changed_at = None
             self._unstable_failures = 0
             self._stable_failures = 0
         elif self._last_decision_stable:
             # 静止画面での失敗。基準にして画面が変わるまで再試行しない。続けば次の変化で少し待つ
             self._reference = _thumbnail(frame_bgr)
+            self._empty = self._reference
             self._ticks_since_change = 0
+            self._changed_at = None
             self._unstable_failures = 0
             self._stable_failures += 1
         else:
@@ -213,6 +276,7 @@ class FrameWatcher:
         """現在の画面を「認識済み」として基準にする（起動直後など）。"""
         self._reference = _thumbnail(frame_bgr)
         self._ticks_since_change = 0
+        self._changed_at = None
         self._unstable_failures = 0
         self._stable_failures = 0
 
@@ -232,6 +296,11 @@ class WatchEvent:
     region: CardBox | None = None  # 変化した領域（ログ用）
     stable: bool = True  # 認識したフレームが静止していたか（ログ用）
     background_changes: int = 0  # 認識中に文字の箱の外だけが変わった回数（ログ用）
+    # 基準フレームとの違いを最初に検知してから、この認識が終わるまで（ログ用）
+    since_change_ms: float = 0.0
+    # 認識したフレームと、直近の「静止して認識に失敗した画面」との差分（ログ用。無ければ None）
+    empty_diff: float | None = None
+    early: bool = False  # 待ちを切り上げて認識した（ログ用）
 
 
 class ChangeCanceller:
@@ -305,9 +374,14 @@ class WatchSession:
         watcher: FrameWatcher | None = None,
         on_status: Callable[[str], None] | None = None,
         identify_fast: Callable[..., IdentifyResult] | None = None,
+        settle_recheck_s: float = 0.0,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if identify is None and identify_fast is None:
             raise ValueError("identify か identify_fast のどちらかは必要です")
+        # 待ちの途中で撮り直すまでの秒数。0 なら撮り直さない（常に次のティックで判定する）
+        self._settle_recheck_s = settle_recheck_s
+        self._sleep = sleep
         self._find_window = find_window
         self._refresh_window = refresh_window
         self._grab = grab
@@ -380,6 +454,15 @@ class WatchSession:
             log.warning("キャプチャに失敗: %s", exc)
             return WatchEvent("error", "キャプチャに失敗しました")
         decision = self.watcher.decide(frame)
+        if decision.pending and self._settle_recheck_s > 0:
+            # 待ちの途中。少し後に撮り直し、画面が止まっていれば次のティックを待たずに読む
+            self._sleep(self._settle_recheck_s)
+            try:
+                frame = self._grab(window.client_rect)
+            except Exception as exc:
+                log.warning("キャプチャに失敗: %s", exc)
+                return WatchEvent("error", "キャプチャに失敗しました")
+            decision = self.watcher.recheck(frame)
         if not decision.recognize:
             return WatchEvent("idle")
 
@@ -411,4 +494,7 @@ class WatchSession:
             region=decision.region,
             stable=decision.stable,
             background_changes=cancel.background_changes,
+            since_change_ms=decision.changed_for_s * 1000 + elapsed,
+            empty_diff=decision.empty_diff,
+            early=decision.early,
         )
