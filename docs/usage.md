@@ -28,13 +28,15 @@
 
 **必要なもの**
 
-- Windows 10 または 11 のパソコン
+- Windows 10 または 11 のパソコン、または macOS 12 以降の Mac（Apple Silicon。Intel Mac 用のビルドは配布していません）
 - PTCGL（インストール済みで、対戦できる状態）
 - インターネット接続（初めて見るカードの情報を取りに行くため）
 
-**ダウンロード**
+Python などを別途インストールする必要はありません。Mac の人は「Mac の場合」へ進んでください。
 
-Python などを別途インストールする必要はありません。
+### Windows の場合
+
+**ダウンロード**
 
 1. ブラウザで配布ページ <https://github.com/willcom1992/ptcgl/releases> を開きます。
 2. いちばん上にある最新版の「Assets」を開き、`ptcgl-windows.zip` をクリックしてダウンロードします。
@@ -54,6 +56,34 @@ zip は約 100 MB、展開後は約 250 MB あります（文字認識のモデ�
 
 - 「Windows によって PC が保護されました」という青い画面が出ることがあります。これは署名のないアプリに対する標準の警告です。「詳細情報」→「実行」を押すと起動できます。
 - ウイルス対策ソフトが反応した場合は、配布元に確認したうえで `PTCGL 日本語カードビューア` フォルダを除外に追加してください。
+
+### Mac の場合
+
+**ダウンロードと置き方**
+
+1. 配布ページ <https://github.com/willcom1992/ptcgl/releases> の最新版の「Assets」から `ptcgl-macos.zip` をダウンロードします。
+2. zip をダブルクリックして展開し、できた `PTCGL 日本語カードビューア.app` を「アプリケーション」フォルダに移します（他の場所でも動きます）。
+3. 更新するときは、古い `.app` を新しいものに置き換えます。設定やカード情報は別の場所（6 章）に保存されているので消えません。
+
+**初回起動時の警告について**
+
+Apple の開発者署名を付けていないため、初回は「開発元を確認できないため開けません」または「"PTCGL 日本語カードビューア" は壊れているため開けません」と出ます。次のどちらかで起動できます。
+
+- `.app` を右クリック →「開く」→ 出てきたダイアログの「開く」を押す（macOS 14 まで）。macOS 15 以降は、一度ダブルクリックして警告を閉じたあと、システム設定 →「プライバシーとセキュリティ」の下のほうにある「このまま開く」を押します。
+- ターミナルで次のコマンドを実行してから開く（ダウンロード時に付く「隔離」属性を外します）。
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/PTCGL 日本語カードビューア.app"
+```
+
+**画面収録の許可**
+
+PTCGL の画面を読むために「画面収録」の許可が必要です。初回起動時に「"PTCGL 日本語カードビューア" が画面を収録しようとしています」と出たら「システム設定を開く」を押し、「画面収録とシステムオーディオ録音」（macOS 14 までは「画面収録」）の一覧でこのアプリをオンにします。**許可したあと、アプリをいったん終了して起動し直してください**（起動中のアプリには反映されません）。
+
+許可するまで、アプリの状態行に「画面収録が許可されていません」と出ます。許可しても出続ける場合は、システム設定の一覧からアプリを削除（− ボタン）して追加し直してみてください。
+
+- 右クリックメニューの「スクリーンショット・配信に写す」は Mac でも使えます。既定では写りません。
+- 本アプリ（Python と Qt の組み合わせ）は Intel Mac 向けには配布していません。Intel Mac では 7 章の手順で自分でビルドできます。
 
 ---
 
@@ -214,12 +244,25 @@ pyinstaller packaging\ptcgl.spec
 以下のコマンド例の `python -m ptcgl` は `"PTCGL 日本語カードビューア.exe"` に読み替えてください（名前に空白があるので引用符で囲みます）。
 exe はコンソールウィンドウを開きません。動作ログは 6 章の `ptcgl.log` に残ります（CLI サブコマンドの結果を画面で見たいときは `python -m ptcgl` を使ってください）。
 
-遊ぶ人に配るときは、`dist\PTCGL 日本語カードビューア` を zip にして GitHub の Releases に添付します（2 章のダウンロード手順はこの名前を前提にしています）。
+遊ぶ人に配るときは、GitHub Actions の `Release` ワークフロー（`.github/workflows/release.yml`）に任せます。`v` で始まるタグを push すると、Windows（`ptcgl-windows.zip`）と macOS（`ptcgl-macos.zip`、Apple Silicon）の両方をビルドしてそのタグのリリースに添付します。リリースがまだ無ければ下書きとして作られるので、変更点を書いてから公開します。
+
+```powershell
+git tag v0.3.0
+git push origin v0.3.0
+gh run watch                       # ビルド（5〜10 分）を見守る
+gh release edit v0.3.0 --notes-file notes.md --draft=false   # 変更点を書いて公開
+```
+
+公開済みのリリースに添付し直すときは、Actions の「Release」→「Run workflow」で `tag` にそのタグ名を入れて実行します（`gh workflow run release.yml -f tag=v0.3.0`）。
+
+手元で zip を作って添付する従来の手順も使えます（Windows の場合）。
 
 ```powershell
 Compress-Archive -Path "dist\PTCGL 日本語カードビューア" -DestinationPath ptcgl-windows.zip
-gh release create v0.1.0 ptcgl-windows.zip --title "v0.1.0" --notes "変更点"
+gh release upload v0.3.0 ptcgl-windows.zip --clobber
 ```
+
+macOS 版は Mac で `pyinstaller packaging/ptcgl.spec` を実行すると `dist/PTCGL 日本語カードビューア.app` ができます（Intel Mac でビルドすれば Intel 用になります）。zip にするときは Finder の「圧縮」か `ditto -c -k --keepParent` を使ってください（署名とシンボリックリンクが保たれます）。署名は PyInstaller の ad-hoc 署名だけなので、受け取った人は 2 章「Mac の場合」の手順で Gatekeeper の警告を抜ける必要があります。
 
 > 注意: `dist\PTCGL 日本語カードビューア` は約 250 MB（zip で約 100 MB）あります。使わない Qt モジュールや OpenCV の動画機能は spec 内の `_DROP_PATTERNS` で除外しています。zip にはキャッシュ済みのカード画像を含めないでください（画像は個人利用のみ。ビルド直後の `dist\PTCGL 日本語カードビューア` には含まれていません）。
 

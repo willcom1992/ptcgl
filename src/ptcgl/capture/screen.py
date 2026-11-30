@@ -1,4 +1,8 @@
-"""mss による画面キャプチャ（物理ピクセル）。"""
+"""mss による画面キャプチャ。
+
+矩形は mss の座標系で渡す（Windows: 物理ピクセル / macOS: ポイント）。返るフレームはどちらも
+物理ピクセルで、Retina では矩形の 2 倍の大きさになる。
+"""
 
 from __future__ import annotations
 

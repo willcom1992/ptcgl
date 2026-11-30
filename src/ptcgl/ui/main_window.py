@@ -263,7 +263,9 @@ class MainWindow(QMainWindow):
         log.info("表示ウィンドウを画面キャプチャに%s", "写さない" if exclude else "写す")
         # 非表示中なら次の showEvent で適用される
         if self.isVisible() and not self._apply_capture_affinity():
-            self.show_message("この Windows では切り替えられません（Windows 10 2004 以降が必要）")
+            self.show_message(
+                "この環境では切り替えられません（Windows 10 2004 以降か macOS が必要）"
+            )
         elif exclude:
             self.show_message("スクリーンショット・配信に写りません")
         else:

@@ -1,4 +1,4 @@
-"""アプリアイコンを生成する（packaging/ptcgl.ico と src/ptcgl/data/icon.png）。
+"""アプリアイコンを生成する（packaging/ptcgl.ico, packaging/ptcgl.icns, src/ptcgl/data/icon.png）。
 
 使い方:
     python scripts/build_icon.py [--preview out.png]
@@ -18,6 +18,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
 ICO_PATH = ROOT / "packaging" / "ptcgl.ico"
+ICNS_PATH = ROOT / "packaging" / "ptcgl.icns"  # macOS の .app 用（Pillow が書ける。iconutil 不要）
 PNG_PATH = ROOT / "src" / "ptcgl" / "data" / "icon.png"
 ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 128, 256]
 S = 1024  # 作画サイズ（縮小して各サイズを作る）
@@ -123,7 +124,8 @@ def main(argv: list[str] | None = None) -> int:
     icon.resize((256, 256), Image.LANCZOS).save(PNG_PATH, optimize=True)
     ICO_PATH.parent.mkdir(parents=True, exist_ok=True)
     icon.save(ICO_PATH, format="ICO", sizes=[(s, s) for s in ICO_SIZES])
-    print(f"{ICO_PATH}\n{PNG_PATH}", file=sys.stderr)
+    icon.save(ICNS_PATH, format="ICNS")  # 1024px から 16〜1024 の各サイズを作る
+    print(f"{ICO_PATH}\n{ICNS_PATH}\n{PNG_PATH}", file=sys.stderr)
     return 0
 
 

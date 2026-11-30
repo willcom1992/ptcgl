@@ -2,7 +2,7 @@
 
 ## 処理パイプライン
 ```
-[capture]  window.py で PTCGL ウィンドウの矩形・DPI を取得 → screen.py (mss) で物理 px キャプチャ
+[capture]  window.py（Windows: Win32 / macOS: window_darwin.py の Quartz）で PTCGL ウィンドウの矩形・DPI を取得 → screen.py (mss) でキャプチャ
     │  numpy 配列 (BGR)
     ▼
 [recognition/ocr + anchor]  パス 1: 縮小フレーム全体を OCR → 番号行「MEG EN 076/132」または
@@ -26,7 +26,8 @@
 
 | モジュール | 役割 | 主なクラス・関数 |
 | --- | --- | --- |
-| `capture/window.py` | ウィンドウ列挙、DWM 拡張フレーム矩形、ウィンドウ DPI、DPI 対応宣言 | `list_windows()`, `find_window()`, `ensure_dpi_aware()` |
+| `capture/window.py` | ウィンドウ列挙、DWM 拡張フレーム矩形、ウィンドウ DPI、DPI 対応宣言。macOS では `window_darwin.py` に委譲 | `list_windows()`, `find_window()`, `ensure_dpi_aware()`, `has_screen_capture_access()` |
+| `capture/window_darwin.py` | macOS: Quartz のウィンドウ一覧（矩形はポイント、タイトルバー 28 pt を除いてクライアント領域とする）、画面収録の許可、`NSWindow.sharingType` によるキャプチャ除外 | `window_from_entry()`, `list_windows()`, `set_exclude_from_capture()` |
 | `capture/screen.py` | 指定矩形のキャプチャ（物理 px）、モニター構成のフィンガープリント | `ScreenCapture.grab()`, `monitor_fingerprint()` |
 | `recognition/detector.py` | カード領域検出（Protocol）。輪郭検出実装と手動領域実装 | `CardDetector`, `ContourCardDetector`, `ManualRegionDetector`, `CardBox` |
 | `recognition/ocr.py` | RapidOCR によるテキスト抽出。スレッド数は自動で 2〜4 に抑え、角度分類は使わない。onnxruntime のメモリアリーナを有効にし、開始時に空打ちで読み込む | `OcrEngine.read()`, `warm_up()`, `default_ocr_threads()`, `cpu_mem_arena_enabled()` |
@@ -247,4 +248,5 @@
 | 2026-11-12 | セット表は同梱に加えて、起動時にリポジトリの main から最新版を取得する | 分母がセット表に無い番号はカードとして採用しないため、新弾が出るたびに約 250 MB の配布物を入れ直す必要があった。表だけなら約 10 KB で、push するだけで全利用者に届く |
 | 2026-11-11 | 番号が隠れる対戦中の詳細表示は Limitless 検索（名前・HP・ワザ名）で特定する | `unique:cards` で同一テキストのカードに絞れる。返るのは代表印刷なので絵柄は未確認扱い |
 | 2026-11-12 | 表示ウィンドウは通常の枠付き・不透明にする（透過しない） | 背景透過を試したが、Windows の Qt ではタイトルバー付きのまま `WA_TranslucentBackground` にすると透過部分が黒く塗られ、枠なしにすると移動・サイズ変更・終了が分かりにくく使いにくかった |
+| 2026-12-01 | macOS 版を GitHub Actions（`release.yml`）でビルドして Releases に添付する。ウィンドウ検出は Quartz（pyobjc）、矩形はポイントのまま mss に渡し、クライアント領域は標準タイトルバー 28 pt を引いて求める。署名は ad-hoc のみ | 開発機は Windows だけで Mac のビルド環境が無い。Quartz からはクライアント領域を直接取れず、Accessibility API は別の許可が要る。Apple Developer ID（年 99 ドル）と公証は見送り、利用者に Gatekeeper の回避手順を案内する |
 | 2026-11-15 | キャプチャ除外は右クリックメニューで切り替えられるようにする（既定は除外のまま） | スクリーンショットや配信に写したい場面があるが、`config.json` を手で書き換えるのは遊ぶ人には難しい。重ねると認識の邪魔になるため既定は変えず、写す状態にしたときは状態行で注意を出す |

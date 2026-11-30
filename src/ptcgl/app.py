@@ -107,6 +107,28 @@ def start_sets_refresh(http) -> threading.Thread:  # noqa: ANN001
     return thread
 
 
+SCREEN_CAPTURE_DENIED_MESSAGE = (
+    "画面収録が許可されていません。システム設定 → プライバシーとセキュリティ → 画面収録で "
+    "このアプリを許可してから、起動し直してください"
+)
+
+
+def warn_if_capture_not_allowed(window) -> bool:  # noqa: ANN001
+    """macOS で「画面収録」が許可されていなければ、許可を求めて状態行に案内を出す。
+
+    許可が無いとキャプチャは壁紙だけの画像になり、ウィンドウは見つかるのに何も認識しない。
+    許可されていれば（Windows では常に）True。
+    """
+    from ptcgl.capture.window import has_screen_capture_access, request_screen_capture_access
+
+    if has_screen_capture_access() is not False:
+        return True
+    log.warning("画面収録が許可されていません。許可を求めます")
+    request_screen_capture_access()  # システムのダイアログを出し、設定の一覧にこのアプリを載せる
+    window.show_message(SCREEN_CAPTURE_DENIED_MESSAGE)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     """常駐モードでアプリケーションを起動し、終了コードを返す。
 
@@ -147,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     window.pause_toggled.connect(worker.set_paused)
 
     window.show()
+    warn_if_capture_not_allowed(window)
     thread.start()
     try:
         code = app.exec()

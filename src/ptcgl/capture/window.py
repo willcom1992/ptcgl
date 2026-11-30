@@ -1,15 +1,15 @@
-"""PTCGL ウィンドウの検出（Win32 API）。
+"""PTCGL ウィンドウの検出（Windows: Win32 API / macOS: Quartz）。
 
-矩形は DWM の拡張フレーム境界を物理ピクセルで取得する。DPI はウィンドウごとに取得し、
-モニター間で倍率が異なる環境でも座標がずれないようにする。
+Windows では矩形を DWM の拡張フレーム境界から物理ピクセルで取得する。DPI はウィンドウごとに
+取得し、モニター間で倍率が異なる環境でも座標がずれないようにする。
+macOS の実装は `window_darwin.py`（矩形はポイント。mss に渡す単位と同じ）。
 """
 
 from __future__ import annotations
 
-import ctypes
+import os
 import re
 import sys
-from ctypes import wintypes
 from dataclasses import dataclass
 
 PTCGL_WINDOW_TITLE = "Pokémon TCG Live"
@@ -17,30 +17,42 @@ PTCGL_PROCESS_NAME = "Pokemon TCG Live.exe"
 
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _dpi_awareness_set = False
+_IS_WINDOWS = sys.platform == "win32"
+_IS_MAC = sys.platform == "darwin"
 
 
 @dataclass(frozen=True)
 class WindowInfo:
-    hwnd: int
+    hwnd: int  # Windows: HWND / macOS: CGWindowID
     title: str
-    process_name: str
-    rect: tuple[int, int, int, int]  # (left, top, width, height) 物理ピクセル
-    client_rect: tuple[int, int, int, int]  # クライアント領域（スクリーン座標、物理ピクセル）
-    dpi: int
+    process_name: str  # Windows: 実行ファイル名（.exe 付き）/ macOS: アプリ名
+    rect: tuple[int, int, int, int]  # (left, top, width, height) mss に渡す単位
+    client_rect: tuple[int, int, int, int]  # クライアント領域（スクリーン座標）
+    dpi: int  # 96 × 拡大率（Retina 2x なら 192）
+    pid: int = 0  # 所有プロセス（macOS で自分のウィンドウを除くため。Windows では 0）
 
     @property
     def scale(self) -> float:
         return self.dpi / 96.0
 
 
+def _mac():  # noqa: ANN202
+    from ptcgl.capture import window_darwin
+
+    return window_darwin
+
+
 def ensure_dpi_aware() -> None:
     """プロセスを Per-Monitor DPI 対応にする（座標を物理ピクセルで扱うため）。
 
     Qt を使う場合は QApplication 生成前に呼ぶ。失敗しても致命的ではない。
+    Windows 以外では何もしない。
     """
     global _dpi_awareness_set
-    if _dpi_awareness_set or sys.platform != "win32":
+    if _dpi_awareness_set or not _IS_WINDOWS:
         return
+    import ctypes
+
     _dpi_awareness_set = True
     user32 = ctypes.windll.user32
     try:
@@ -54,6 +66,9 @@ def ensure_dpi_aware() -> None:
 
 
 def _window_dpi(hwnd: int) -> int:
+    import ctypes
+    from ctypes import wintypes
+
     try:
         dpi = ctypes.windll.user32.GetDpiForWindow(wintypes.HWND(hwnd))
         return int(dpi) or 96
@@ -62,6 +77,9 @@ def _window_dpi(hwnd: int) -> int:
 
 
 def _frame_rect(hwnd: int) -> tuple[int, int, int, int]:
+    import ctypes
+    from ctypes import wintypes
+
     rect = wintypes.RECT()
     try:
         hr = ctypes.windll.dwmapi.DwmGetWindowAttribute(
@@ -106,6 +124,8 @@ def _process_name(hwnd: int) -> str:
 
 
 def get_window_info(hwnd: int) -> WindowInfo:
+    if _IS_MAC:
+        return _mac().get_window_info(hwnd)
     import win32gui
 
     return WindowInfo(
@@ -120,7 +140,9 @@ def get_window_info(hwnd: int) -> WindowInfo:
 
 def list_windows() -> list[WindowInfo]:
     """タイトルを持つ可視トップレベルウィンドウを列挙する。"""
-    if sys.platform != "win32":
+    if _IS_MAC:
+        return _mac().list_windows()
+    if not _IS_WINDOWS:
         return []
     import win32gui
 
@@ -141,17 +163,23 @@ def list_windows() -> list[WindowInfo]:
 
 def is_own_window(hwnd: int) -> bool:
     """このプロセス自身のウィンドウか（表示ウィンドウを PTCGL と誤認しないため）。"""
-    if sys.platform != "win32":
+    if _IS_MAC:
+        return _mac().is_own_window(hwnd)
+    if not _IS_WINDOWS:
         return False
     try:
-        import os
-
         import win32process
 
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
         return pid == os.getpid()
     except Exception:
         return False
+
+
+def _normalize_process_name(name: str) -> str:
+    """プロセス名の比較用。macOS のアプリ名には ".exe" が付かないので外して比べる。"""
+    name = name.strip().lower()
+    return name[:-4] if name.endswith(".exe") else name
 
 
 def find_window(
@@ -167,10 +195,13 @@ def find_window(
             pattern = re.compile(title_pattern, re.IGNORECASE)
         except re.error:  # 設定に不正な正規表現が入っていてもリテラルとして扱う
             pattern = re.compile(re.escape(title_pattern), re.IGNORECASE)
+    wanted = _normalize_process_name(process_name) if process_name else ""
+    own_pid = os.getpid()
     for info in list_windows():
-        if is_own_window(info.hwnd):
+        own = info.pid == own_pid if info.pid else is_own_window(info.hwnd)
+        if own:
             continue
-        if process_name and info.process_name.lower() == process_name.lower():
+        if wanted and _normalize_process_name(info.process_name) == wanted:
             return info
         if pattern and pattern.search(info.title):
             return info
@@ -185,7 +216,9 @@ def find_ptcgl_window() -> tuple[int, int, int, int] | None:
 
 def is_window_alive(hwnd: int) -> bool:
     """ウィンドウハンドルがまだ有効で可視か。"""
-    if sys.platform != "win32":
+    if _IS_MAC:
+        return _mac().is_window_alive(hwnd)
+    if not _IS_WINDOWS:
         return False
     import win32gui
 
@@ -196,7 +229,9 @@ def is_window_alive(hwnd: int) -> bool:
 
 
 def is_window_minimized(hwnd: int) -> bool:
-    if sys.platform != "win32":
+    if _IS_MAC:
+        return _mac().is_window_minimized(hwnd)
+    if not _IS_WINDOWS:
         return False
     import win32gui
 
@@ -211,16 +246,39 @@ _WDA_EXCLUDEFROMCAPTURE = 0x11
 
 
 def set_exclude_from_capture(hwnd: int, enabled: bool = True) -> bool:
-    """自分のウィンドウを画面キャプチャから除外する（Windows 10 2004 以降）。
+    """自分のウィンドウを画面キャプチャから除外する（Windows 10 2004 以降 / macOS）。
 
     表示ウィンドウが PTCGL に重なっていても、キャプチャしたフレームに写り込まないようにする。
     成功すれば True。非対応環境では False を返し、呼び出し側は重ならない配置に頼る。
+    `hwnd` は Qt の `winId()`（Windows: HWND / macOS: NSView のポインタ）。
     """
-    if sys.platform != "win32":
+    if _IS_MAC:
+        return _mac().set_exclude_from_capture(hwnd, enabled)
+    if not _IS_WINDOWS:
         return False
+    import ctypes
+    from ctypes import wintypes
+
     try:
         affinity = _WDA_EXCLUDEFROMCAPTURE if enabled else _WDA_NONE
         ok = ctypes.windll.user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), affinity)
         return bool(ok)
     except (AttributeError, OSError):
         return False
+
+
+def has_screen_capture_access() -> bool | None:
+    """画面をキャプチャする権限があるか。macOS 以外は常に True（許可の仕組みが無い）。
+
+    macOS で判定できないときは None。
+    """
+    if _IS_MAC:
+        return _mac().has_screen_capture_access()
+    return True
+
+
+def request_screen_capture_access() -> bool:
+    """macOS の「画面収録」の許可を求める。他の OS では何もせず True。"""
+    if _IS_MAC:
+        return _mac().request_screen_capture_access()
+    return True

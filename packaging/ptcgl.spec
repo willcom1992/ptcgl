@@ -1,34 +1,35 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 仕様（onedir）。
+"""PyInstaller 仕様（onedir。Windows と macOS 共用）。
 
     pyinstaller packaging/ptcgl.spec
 
 RapidOCR の ONNX モデル・設定ファイルと、パッケージ同梱の en_sets.json・icon.png を含める。
-exe のアイコンは packaging/ptcgl.ico（scripts/build_icon.py で生成）。
 初回起動時に外部からモデルをダウンロードしない構成にする。
 
 exe とフォルダの名前は「PTCGL 日本語カードビューア」。公式クライアント（Pokémon TCG Live）と
 紛らわしい "ptcgl.exe" を避け、ウィンドウ題名（ui/main_window.py の WINDOW_TITLE）と揃える。
-バージョン情報（説明・製品名・バージョン）は exe のプロパティとタスクマネージャーに出る。
+
+Windows: dist/PTCGL 日本語カードビューア/PTCGL 日本語カードビューア.exe
+    アイコンは packaging/ptcgl.ico。バージョン情報（説明・製品名・バージョン）は exe の
+    プロパティとタスクマネージャーに出る。
+macOS: dist/PTCGL 日本語カードビューア.app
+    アイコンは packaging/ptcgl.icns（どちらも scripts/build_icon.py で生成）。署名は
+    PyInstaller の ad-hoc 署名のみ（Apple Developer ID は使わない）。
 """
 
 import os
 import pathlib
 import re
+import sys
 
 import rapidfuzz
 from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
-from PyInstaller.utils.win32.versioninfo import (
-    FixedFileInfo,
-    StringFileInfo,
-    StringStruct,
-    StringTable,
-    VarFileInfo,
-    VarStruct,
-    VSVersionInfo,
-)
+
+IS_WINDOWS = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 APP_DISPLAY_NAME = "PTCGL 日本語カードビューア"
+BUNDLE_IDENTIFIER = "io.github.willcom1992.ptcgl"
 _SRC = pathlib.Path(SPECPATH).parent / "src" / "ptcgl"
 
 
@@ -41,8 +42,18 @@ def _read_version() -> str:
     return m.group(1)
 
 
-def _version_info(version: str) -> VSVersionInfo:
+def _version_info(version: str):
     """Windows のバージョンリソース。"0.1.0" → (0, 1, 0, 0)。"""
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo,
+        StringFileInfo,
+        StringStruct,
+        StringTable,
+        VarFileInfo,
+        VarStruct,
+        VSVersionInfo,
+    )
+
     nums = [int(x) for x in re.findall(r"\d+", version)][:4]
     nums += [0] * (4 - len(nums))
     strings = {
@@ -73,14 +84,19 @@ datas += collect_data_files("rapidocr_onnxruntime")  # models/*.onnx, config.yam
 datas += collect_data_files("ptcgl", includes=["data/*.json", "data/*.png"])
 
 binaries = collect_dynamic_libs("onnxruntime")
-# rapidfuzz の C++ 拡張は site-packages/rapidfuzz.libs/ の DLL に依存するが、PyInstaller の
-# フックが無いため同梱されない（純 Python 実装に黙って落ちる）。明示的に集める
+# Windows の rapidfuzz は C++ 拡張が site-packages/rapidfuzz.libs/ の DLL に依存するが、PyInstaller の
+# フックが無いため同梱されない（純 Python 実装に黙って落ちる）。明示的に集める。
+# macOS の wheel は rapidfuzz/.dylibs/ にあり、PyInstaller が依存解決で拾う
 _rf_libs = pathlib.Path(rapidfuzz.__file__).parent.parent / "rapidfuzz.libs"
-binaries += [(str(p), "rapidfuzz.libs") for p in _rf_libs.glob("*.dll")]
+if _rf_libs.is_dir():
+    binaries += [(str(p), "rapidfuzz.libs") for p in _rf_libs.glob("*.dll")]
 
 hiddenimports = []
 hiddenimports += collect_submodules("rapidocr_onnxruntime")
-hiddenimports += ["win32gui", "win32process", "win32api", "win32con", "pywintypes"]
+if IS_WINDOWS:
+    hiddenimports += ["win32gui", "win32process", "win32api", "win32con", "pywintypes"]
+if IS_MAC:
+    hiddenimports += ["Quartz", "AppKit", "objc", "ptcgl.capture.window_darwin"]
 
 a = Analysis(
     ["../src/ptcgl/__main__.py"],
@@ -115,6 +131,15 @@ _DROP_PATTERNS = (
     "opencv_videoio_ffmpeg",  # 動画入出力（headless でも同梱される）
     "pil/_avif",  # Pillow の AVIF プラグイン
 )
+if IS_MAC:
+    # macOS の Qt はフレームワーク（QtQuick.framework/...）とプラグイン（libqsvg.dylib）の名前になる。
+    # cocoa プラットフォームプラグインが依存する QtNetwork / QtPrintSupport は落とさない
+    _DROP_PATTERNS += (
+        "qtquick", "qtqml", "qtvirtualkeyboard",
+        "qtpdf", "libqpdf.dylib",
+        "qtsvg", "libqsvg.dylib", "libqsvgicon.dylib",
+        "qtmultimedia", "qtwebengine", "qtwebchannel", "qtpositioning", "qtlocation",
+    )
 
 
 def _drop(entries):
@@ -143,8 +168,8 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,  # 動作ログは user_data_dir/ptcgl.log に残す（app.configure_file_logging）
-    icon=os.path.join(SPECPATH, "ptcgl.ico"),
-    version=_version_info(APP_VERSION),
+    icon=os.path.join(SPECPATH, "ptcgl.icns" if IS_MAC else "ptcgl.ico"),
+    version=_version_info(APP_VERSION) if IS_WINDOWS else None,
 )
 coll = COLLECT(
     exe,
@@ -155,3 +180,21 @@ coll = COLLECT(
     upx=False,
     name=APP_DISPLAY_NAME,
 )
+
+if IS_MAC:
+    app = BUNDLE(
+        coll,
+        name=f"{APP_DISPLAY_NAME}.app",
+        icon=os.path.join(SPECPATH, "ptcgl.icns"),
+        bundle_identifier=BUNDLE_IDENTIFIER,
+        info_plist={
+            "CFBundleName": APP_DISPLAY_NAME,
+            "CFBundleDisplayName": APP_DISPLAY_NAME,
+            "CFBundleShortVersionString": APP_VERSION,
+            "CFBundleVersion": APP_VERSION,
+            "LSMinimumSystemVersion": "12.0",
+            "LSApplicationCategoryType": "public.app-category.utilities",
+            "NSHighResolutionCapable": True,
+            "NSHumanReadableCopyright": "https://github.com/willcom1992/ptcgl",
+        },
+    )

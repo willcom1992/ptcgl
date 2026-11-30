@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ptcgl"
 version = "0.2.0"
-description = "PTCGL の英語カードを画面から認識し、日本語版カード画像を表示する Windows アプリ"
+description = "PTCGL の英語カードを画面から認識し、日本語版カード画像を表示するデスクトップアプリ（Windows / macOS）"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -21,6 +21,9 @@ dependencies = [
   "rapidfuzz>=3.6",
   "platformdirs>=4.0",
   "pywin32>=306; sys_platform == 'win32'",
+  # macOS: ウィンドウ列挙（Quartz）とキャプチャ除外（AppKit の NSWindow.sharingType）
+  "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+  "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
 ]
 
 [project.optional-dependencies]

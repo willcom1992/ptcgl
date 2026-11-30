@@ -1,0 +1,100 @@
+# 配布物（Windows の zip と macOS の .app の zip）を作り、GitHub Releases に添付する。
+#
+# - `v*` のタグを push すると両方をビルドし、そのタグのリリースに添付する。
+#   リリースがまだ無ければ下書き（draft）として作るので、変更点を書いてから公開する。
+# - 手動実行（workflow_dispatch）で `tag` を指定すると、既存のリリースに添付し直す。
+#   空のままなら添付せず、ワークフローのアーティファクトに残すだけ（ビルド確認用）。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "添付先のリリースタグ（例 v0.2.0）。空ならアーティファクトに残すだけ"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: PTCGL 日本語カードビューア
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: ptcgl-windows.zip
+          - os: macos-latest  # Apple Silicon（arm64）
+            asset: ptcgl-macos.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+
+      - name: Build (PyInstaller)
+        run: pyinstaller --noconfirm packaging/ptcgl.spec
+
+      # 起動と OS 固有モジュール（Win32 / Quartz）の同梱を確かめる。ネットワークは使わない
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "dist\$env:APP_NAME\$env:APP_NAME.exe" windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "dist\$env:APP_NAME\$env:APP_NAME.exe" config-path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" windows
+          "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" config-path
+          codesign --verify --deep --strict "dist/$APP_NAME.app"
+          du -sh "dist/$APP_NAME.app"
+
+      - name: Zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "dist\$env:APP_NAME" -DestinationPath "${{ matrix.asset }}"
+      - name: Zip (macOS)
+        if: runner.os == 'macOS'
+        # ditto はシンボリックリンク・実行権限・署名を保ったまま zip にする（Finder と同じ）
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/$APP_NAME.app" "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+          compression-level: 0  # すでに zip
+
+  release:
+    needs: build
+    if: github.event_name == 'push' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          ls -la assets
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --title "$TAG" --notes "（変更点をここに書いてから公開する）"
+          fi
+          gh release upload "$TAG" assets/*.zip --clobber
