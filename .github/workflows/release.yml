@@ -31,7 +31,8 @@ jobs:
         include:
           - os: windows-latest
             asset: ptcgl-windows.zip
-          - os: macos-latest  # Apple Silicon（arm64）
+          # Apple Silicon（arm64）。ランナーの更新で署名やビルドの挙動が変わらないよう OS を固定する
+          - os: macos-15
             asset: ptcgl-macos.zip
     runs-on: ${{ matrix.os }}
     steps:
@@ -57,8 +58,8 @@ jobs:
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'
         run: |
-          "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" windows
-          "dist/$APP_NAME.app/Contents/MacOS/$APP_NAME" config-path
+          "dist/$APP_NAME.app/Contents/MacOS/ptcgl" windows
+          "dist/$APP_NAME.app/Contents/MacOS/ptcgl" config-path
           codesign --verify --deep --strict "dist/$APP_NAME.app"
           du -sh "dist/$APP_NAME.app"
 

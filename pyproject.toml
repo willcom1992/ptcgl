@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ptcgl"
-version = "0.2.0"
+version = "0.3.0"
 description = "PTCGL の英語カードを画面から認識し、日本語版カード画像を表示するデスクトップアプリ（Windows / macOS）"
 readme = "README.md"
 requires-python = ">=3.10"

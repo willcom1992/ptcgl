@@ -15,6 +15,9 @@ Windows: dist/PTCGL 日本語カードビューア/PTCGL 日本語カードビ�
 macOS: dist/PTCGL 日本語カードビューア.app
     アイコンは packaging/ptcgl.icns（どちらも scripts/build_icon.py で生成）。署名は
     PyInstaller の ad-hoc 署名のみ（Apple Developer ID は使わない）。
+    バンドル内の実行ファイル（Contents/MacOS/）は "ptcgl" にする。実行ファイル名が日本語だと
+    codesign が Bus error で落ちて署名できない（macOS 15/26 で確認）。Dock やメニューバーに
+    出る名前は Info.plist の CFBundleName なので日本語のまま。
 """
 
 import os
@@ -29,6 +32,7 @@ IS_WINDOWS = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 APP_DISPLAY_NAME = "PTCGL 日本語カードビューア"
+EXE_NAME = "ptcgl" if IS_MAC else APP_DISPLAY_NAME
 BUNDLE_IDENTIFIER = "io.github.willcom1992.ptcgl"
 _SRC = pathlib.Path(SPECPATH).parent / "src" / "ptcgl"
 
@@ -162,7 +166,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name=APP_DISPLAY_NAME,
+    name=EXE_NAME,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
