@@ -53,30 +53,31 @@
   合成カード画像（"Pineco", "HP 60", "001/198" を描画）に対する exe 内 OCR が動作した（OCR 2.9 s、名前・HP・番号をすべて正しく読み取り、SVI #1 → SV1V #1 を照合）
 - 既知の問題として `-v` を先頭に置くと GUI が起動してしまうエントリポイントの不具合を修正した
 
-## 評価結果
+## 評価結果（2026-11-30 実行、サンプル 15 枚）
 
-- サンプル数: 14
-- 検出率: 12/14 (86%)
-- 英語カード特定率: 11/14 (79%)
-- 日本語照合率（ラベルあり分）: 0/0
-- 所要時間 中央値: 7208 ms
+- サンプル数: 15
+- 検出率: 13/15 (87%)
+- 英語カード特定率: 12/15 (80%)
+- 日本語照合率（ラベルあり分）: 1/1
+- 所要時間 中央値: 3788 ms
 
 | file | env | detect | OCR name/number | EN 特定 | JP 照合 | 時間(ms) | 備考 |
 |---|---|---|---|---|---|---|---|
-| shot01_172654.png | 2560x1440 / window | NG | - | NG (None) | - | 5473 | 拡大なし（盤面のみ・負例） 拡大表示されたカードが見つかりません（番号・HP のいずれも検出できず） |
-| shot02_172707.png | 2560x1440 / window | OK | Charmander None/None | OK (PFL #11 (en)) | - | 6790 | 対戦中の詳細表示 Charmander HP80（番号非表示）  |
-| shot03_172933.png | 2560x1440 / window | OK | Mega Charizard Y None/None | OK (ASC #22 (en)) | - | 6279 | 対戦中の詳細表示 Mega Charizard Y ex HP360（番号非表示）  |
-| shot04_172941.png | 2560x1440 / window | OK | Megy Charizard Y None/None | NG (None) | - | 4510 | 拡大なし（攻撃アニメーション中・負例） 検索で見つかりません: Megy Charizard Y HP360 |
-| shot05_173359.png | 2560x1440 / window | OK | Riolu None/None | OK (ASC #112 (en) 同一カード) | - | 6760 | 対戦中の詳細表示 Riolu HP80（番号非表示）  |
-| shot06_173408.png | 2560x1440 / window | OK | Riolu 76/132 | OK (MEG #76 (en)) | - | 10187 | 手札ホバーのフルカード Riolu 076/132  |
-| shot07_173444.png | 2560x1440 / window | NG | - | NG (None) | - | 3558 | 手札ホバーのフルカード Basic Fighting Energy MEE 006（分母なし） 拡大表示されたカードが見つかりません（番号・HP のいずれも検出できず） |
-| shot08_173534.png | 2560x1440 / window | OK | Solrock 75/132 | OK (MEG #75 (en)) | - | 11608 | 手札ホバーのフルカード Solrock 075/132  |
-| shot09_173540.png | 2560x1440 / window | OK | TeamRocket'sPetrel 176/182 | OK (DRI #176 (en)) | - | 6593 | 場に出した直後のフルカード Team Rocket's Petrel 176/182  |
-| shot10_173544.png | 2560x1440 / window | OK | Salvatore 160/162 | OK (TEF #160 (en)) | - | 8008 | 場に出した直後のフルカード Salvatore 160/162  |
-| shot11_173901.png | 2560x1440 / window | OK | Team Rocket'sPetrel 176/182 | OK (DRI #176 (en)) | - | 11427 | 捨て札一覧からのフルカード Team Rocket's Petrel 176/182  |
-| shot12_173915.png | 2560x1440 / window | OK | Gravity Mountain 177/191 | OK (SSP #177 (en)) | - | 7627 | スタジアムのフルカード Gravity Mountain 177/191  |
-| shot13_173923.png | 2560x1440 / window | OK | Buddy-Buddy Poffin 144/162 | OK (TEF #144 (en)) | - | 7654 | 捨て札一覧からのフルカード Buddy-Buddy Poffin 144/162  |
-| shot14_174129.png | 2560x1440 / window | OK | N's Zoroarke 98/159 | OK (JTG #98 (en)) | - | 9692 | バトル場の詳細表示（カードが傾く・右に情報パネル） N's Zoroark ex 098/159  |
+| shot01_172654.png | 2560x1440 / window | NG | - | NG (None) | - | 1531 | 拡大なし（盤面のみ・負例） 拡大表示されたカードが見つかりません（番号・HP のいずれも検出できず） |
+| shot02_172707.png | 2560x1440 / window | OK | Charmander None/None | OK (PFL #11 (en)) | - | 3953 | 対戦中の詳細表示 Charmander HP80（番号非表示）  |
+| shot03_172933.png | 2560x1440 / window | OK | Mega Charizard Y None/None | OK (ASC #22 (en)) | - | 4452 | 対戦中の詳細表示 Mega Charizard Y ex HP360（番号非表示）  |
+| shot04_172941.png | 2560x1440 / window | OK | Megy Charizard Y None/None | NG (None) | - | 1075 | 拡大なし（攻撃アニメーション中・負例） 検索で見つかりません: Megy Charizard Y HP360 |
+| shot05_173359.png | 2560x1440 / window | OK | Riolu None/None | OK (ASC #112 (en) 同一カード) | - | 3457 | 対戦中の詳細表示 Riolu HP80（番号非表示）  |
+| shot06_173408.png | 2560x1440 / window | OK | None 76/132 | OK (MEG #76 (en)) | - | 5682 | 手札ホバーのフルカード Riolu 076/132  |
+| shot07_173444.png | 2560x1440 / window | NG | - | NG (None) | - | 1757 | 手札ホバーのフルカード Basic Fighting Energy MEE 006（分母なし） 拡大表示されたカードが見つかりません（番号・HP のいずれも検出できず） |
+| shot08_173534.png | 2560x1440 / window | OK | None 75/132 | OK (MEG #75 (en)) | - | 6247 | 手札ホバーのフルカード Solrock 075/132  |
+| shot09_173540.png | 2560x1440 / window | OK | None 176/182 | OK (DRI #176 (en)) | - | 3508 | 場に出した直後のフルカード Team Rocket's Petrel 176/182  |
+| shot10_173544.png | 2560x1440 / window | OK | None 160/162 | OK (TEF #160 (en)) | - | 3699 | 場に出した直後のフルカード Salvatore 160/162  |
+| shot11_173901.png | 2560x1440 / window | OK | None 176/182 | OK (DRI #176 (en)) | - | 2690 | 捨て札一覧からのフルカード Team Rocket's Petrel 176/182  |
+| shot12_173915.png | 2560x1440 / window | OK | None 177/191 | OK (SSP #177 (en)) | - | 3788 | スタジアムのフルカード Gravity Mountain 177/191  |
+| shot13_173923.png | 2560x1440 / window | OK | None 144/162 | OK (TEF #144 (en)) | - | 4218 | 捨て札一覧からのフルカード Buddy-Buddy Poffin 144/162  |
+| shot14_174129.png | 2560x1440 / window | OK | None 98/159 | OK (JTG #98 (en)) | - | 5070 | バトル場の詳細表示（カードが傾く・右に情報パネル） N's Zoroark ex 098/159  |
+| shot15_000700.png | 2560x1440 / window | OK | None 60/94 | OK (PFL #60 (en)) | OK (M2 #50 (jp)) | 5257 | 場のカードを選んだときに左に出る大きな表示 Carvanha 060/094（番号行は 22px で全画面の検出では途切れることがある。HP バッジ領域の読み直しで拾う。画像はクライアント領域 2558x1406）  |
 
 ## 失敗例
 
@@ -86,9 +87,9 @@
 
 OCR:
 ```
-0.99 Professor
 0.99 Riolu
 1.00 80
+0.90 Stab
 0.99 39:00
 1.00 13
 0.99 3
@@ -126,7 +127,6 @@ OCR:
 OCR:
 ```
 0.60 NOW
-0.97 WidePika
 0.94 300*
 0.76 190 0
 0.99 Pecharunt
@@ -164,7 +164,6 @@ OCR:
 1.00 Tarragon
 0.99 Ultra Ball
 ```
-
 
 ## 2026-11-12 解像度別の認識率（合成画像による検証）
 
